@@ -1,0 +1,2 @@
+/* All styles live inside Shadow DOM (MODAL_CSS / scan button <style> in bridge.js).
+   This file satisfies the manifest css entry — intentionally empty. */

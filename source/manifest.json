@@ -1,0 +1,78 @@
+{
+  "manifest_version": 3,
+  "name": "SMP - Secure Messages Plugin",
+  "version": "2.0.0",
+  "description": "Detects passwords, tokens and secrets in messaging apps and secures them with end-to-end encrypted SecNote links.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "permissions": ["storage", "scripting"],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://app.slack.com/*",
+        "https://discord.com/*",
+        "https://web.telegram.org/*",
+        "https://teams.live.com/*",
+        "https://web.whatsapp.com/*"
+      ],
+      "js": ["dist/secretDetector.js", "interceptor.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true,
+      "match_origin_as_fallback": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://app.slack.com/*",
+        "https://discord.com/*",
+        "https://web.telegram.org/*",
+        "https://teams.live.com/*",
+        "https://web.whatsapp.com/*"
+      ],
+      "js": ["dist/secretDetector.js", "bridge.js"],
+      "css": ["content.css"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true,
+      "match_origin_as_fallback": true
+    },
+    {
+      "matches": ["https://*/*/owa/*"],
+      "js": ["dist/secretDetector.js", "interceptor.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://*/*/owa/*"],
+      "js": ["dist/secretDetector.js", "bridge.js"],
+      "css": ["content.css"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  }
+}
