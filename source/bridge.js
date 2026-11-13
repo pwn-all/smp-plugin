@@ -252,12 +252,10 @@ function isSendKeyEvent(e) {
 
   // 'auto' — infer from element type
   const el = e.target;
-  // textarea: Enter is newline, Ctrl/Cmd+Enter sends
-  if (el?.tagName === 'TEXTAREA') return e.ctrlKey || e.metaKey;
-  // contenteditable: plain Enter sends; Shift+Enter is newline
-  if (el?.isContentEditable) return !e.shiftKey;
-  // input[type=text/…]: Enter sends
-  if (el?.tagName === 'INPUT') return !e.shiftKey;
+  // Chat composers send on Enter or Ctrl/Cmd+Enter; Shift+Enter is a newline. A <textarea>
+  // whose Enter only adds a line still opens the dialog when it holds a secret: a false alarm
+  // costs a click, a missed send leaks the secret.
+  if (el?.tagName === 'TEXTAREA' || el?.isContentEditable || el?.tagName === 'INPUT') return !e.shiftKey;
   return false;
 }
 
@@ -279,9 +277,10 @@ function isPersonalInfoField(el) {
   // textarea and contenteditable/role=textbox are always text-composition areas.
   // They can carry aria-haspopup="listbox" for emoji/mention autocomplete without
   // being combobox selectors, so skip all ARIA widget checks for them.
+  // Their aria-label / placeholder carry channel and contact names ("Message #auth",
+  // "Message #login-issues"), so only developer-set attributes are checked.
   if (tag === 'TEXTAREA' || el.isContentEditable || role === 'textbox') {
     const hay = [el.name, el.id, el.getAttribute('autocomplete'),
-                  el.getAttribute('placeholder'), el.getAttribute('aria-label'),
                   el.getAttribute('data-testid')].filter(Boolean).join(' ');
     return PERSONAL_INFO_RE.test(hay);
   }
@@ -320,10 +319,11 @@ function getActiveEditorQuery() {
   const customSel = getActiveCustomEditorSelector();
   if (!customSel) return EDITOR_QUERY;
   const rule = getActivePlatformRule();
+  // :is() keeps selectors that already name the tag ("textarea[name=message]") or list alternatives valid.
   switch (rule?.inputType) {
-    case 'textarea': return `textarea${customSel}`;
-    case 'input':    return `input${customSel}`;
-    default:         return `[contenteditable="true"]${customSel}`;
+    case 'textarea': return `textarea:is(${customSel})`;
+    case 'input':    return `input:is(${customSel})`;
+    default:         return `[contenteditable="true"]:is(${customSel})`;
   }
 }
 
@@ -503,20 +503,12 @@ let allowNextUserSend = null;  // { editor, text, expiresAt } — one real send 
 const pendingLexicalReplacements = new Map();
 const checkedSendEvents = new WeakSet();
 
-const FOOTER_MARKERS = [
-  '\n**One-time view of secrets:**',
-  '\n**One-time view of secrets:',
-  '\nOne-time view of secrets:',
-  '\nOne-time view:',
-];
+// Our own footer line ("One-time view of secrets: <url>", bold on Discord) is blanked to the same
+// length before scanning, so offsets stay valid and text typed after it is still scanned.
+const FOOTER_LINE_RE = /^(?:\*\*)?One-time view(?: of secrets)?:(?:\*\*)?[ \t]+https?:\/\/\S+[ \t]*$/gm;
 
-function stripSecNoteFooter(text) {
-  let first = -1;
-  for (const marker of FOOTER_MARKERS) {
-    const idx = text.indexOf(marker);
-    if (idx !== -1 && (first === -1 || idx < first)) first = idx;
-  }
-  return first === -1 ? text : text.slice(0, first);
+function maskSecNoteFooter(text) {
+  return text.replace(FOOTER_LINE_RE, line => ' '.repeat(line.length));
 }
 
 function getFooterForEditor(editor, url) {
@@ -527,7 +519,7 @@ function getFooterForEditor(editor, url) {
 function getEditorSecrets(editor) {
   const text = getEditorText(editor);
   if (!text || !text.trim()) return [];
-  return findSecrets(stripSecNoteFooter(text), settings?.enabledPatterns, settings);
+  return findSecrets(maskSecNoteFooter(text), settings?.enabledPatterns, settings);
 }
 
 function updateDiscordEditorSensitivity(editor) {
@@ -607,16 +599,6 @@ function safeSend(msg) {
 
 async function loadSettings() {
   settings = await safeSend({ action: 'getSettings' }).catch(() => null);
-  try {
-    window.postMessage({
-      __secnote_settings: true,
-      settings: {
-        enabledPatterns: settings?.enabledPatterns ?? null,
-        statEnabled: settings?.statEnabled,
-        statSensitivity: settings?.statSensitivity,
-      },
-    }, window.location.origin);
-  } catch {}
   // Track already-focused editor once custom rules are available
   const editor = resolveEditorElement(document.activeElement) ||
     pickBestEditor(document.querySelectorAll(getActiveEditorQuery()));
@@ -725,17 +707,16 @@ window.addEventListener('message', async e => {
       return;
     }
     const text = getEditorText(editor);
-    const secrets = findSecrets(stripSecNoteFooter(text), e.data.enabledPatterns, e.data.statSettings);
+    const secrets = findSecrets(maskSecNoteFooter(text), e.data.enabledPatterns, e.data.statSettings);
     if (!secrets.length) {
       e.source.postMessage({ __secnote: 'scanDone', handled: true, clean: true }, e.origin);
       return;
     }
     if (e.data.autoReplace) {
-      const { numbered, bundleText } = buildBundle(secrets);
+      const { numbered, bundleText } = buildBundle(secrets, text);
       const resp = await secureOne(bundleText, e.data.ttl);
       if (resp?.success) {
         const replaced = await applyBundleToEditorAsync(editor, numbered, resp.url);
-        if (replaced) postFetchReplace(numbered, resp.url);
         e.source.postMessage({ __secnote: 'scanDone', handled: true, replaced }, e.origin);
       } else {
         e.source.postMessage({ __secnote: 'scanDone', handled: false }, e.origin);
@@ -991,7 +972,7 @@ function showModal(secrets, editor, targetDoc = document) {
   const ttlSel      = shadow.getElementById('ttlSel');
   const checkboxes  = [...shadow.querySelectorAll('.secrets-list input[type=checkbox]')];
 
-  const cancelScan = () => { scanInProgress = false; pendingSend = null; hideButtonProgress(); hideModal(); };
+  const cancelScan = () => { scanInProgress = false; pendingSend = null; hideButtonProgress(); hideModal(); focusEditor(editor); };
   overlay.addEventListener('click', e => { if (e.target === overlay) cancelScan(); });
   closeBtn.addEventListener('click', cancelScan);
   cancelBtn.addEventListener('click', cancelScan);
@@ -1015,7 +996,7 @@ function showModal(secrets, editor, targetDoc = document) {
 
     const chosenTtl = parseInt(ttlSel.value, 10);
     const selected = selectedIndices.map(i => secrets[i]);
-    const { numbered, bundleText } = buildBundle(selected);
+    const { numbered, bundleText } = buildBundle(selected, getEditorText(editor));
 
     progressMsg.textContent = `Securing ${numbered.filter((s,i,a) => a.findIndex(x=>x.value===s.value)===i).length} secret(s)…`;
 
@@ -1052,7 +1033,6 @@ function showModal(secrets, editor, targetDoc = document) {
       secureBtn.disabled = sendAsIs.disabled = cancelBtn.disabled = closeBtn.disabled = false;
       return;
     }
-    postFetchReplace(numbered, resp.url);
     hideModal();
     setTimeout(retriggerSend, 80);
   });
@@ -1085,11 +1065,12 @@ async function secureOne(value, ttl) {
   return safeSend({ action: 'secureText', text: value, ttl });
 }
 
-// Assign sequential SC IDs, deduplicating by value.
+// Assign sequential SC IDs, deduplicating by value, after any {SC:NNNN} already in the
+// message (an earlier secured part keeps its own link and numbers).
 // Returns secrets annotated with { scId, placeholder } plus the bundle text.
-function buildBundle(secrets) {
+function buildBundle(secrets, messageText = '') {
   const valueToId = new Map();
-  let counter = 0;
+  let counter = Math.max(0, ...[...messageText.matchAll(/\{SC:(\d{4})\}/g)].map(m => Number(m[1])));
   const numbered = secrets.map(s => {
     if (!valueToId.has(s.value)) valueToId.set(s.value, ++counter);
     const scId = String(valueToId.get(s.value)).padStart(4, '0');
@@ -1107,7 +1088,6 @@ function buildBundle(secrets) {
 }
 
 function applyBundleToText(text, numberedSecrets, url, editor = null) {
-  text = stripSecNoteFooter(text);
   const sorted = [...numberedSecrets].sort((a, b) => b.start - a.start);
   for (const s of sorted) {
     text = text.slice(0, s.start) + s.placeholder + text.slice(s.end);
@@ -1143,21 +1123,9 @@ function dispatchModelReplacementEvents(editor, text) {
   const doc = editor.ownerDocument || document;
   const win = doc.defaultView || window;
 
-  try {
-    const beforeInput = new win.InputEvent('beforeinput', {
-      bubbles: true,
-      cancelable: true,
-      composed: true,
-      inputType: 'insertReplacementText',
-      data: text,
-    });
-    editor.dispatchEvent(beforeInput);
-    if (getEditorText(editor).includes('{SC:')) {
-      editor.dispatchEvent(new win.Event('input', { bubbles: true, composed: true }));
-      return true;
-    }
-  } catch {}
-
+  // A paste over the selection is one model operation in CKEditor 5, ProseMirror, Lexical and
+  // Quill. No synthetic beforeinput: CKEditor turns every "\n" of insertReplacementText into an
+  // Enter, which a chat app treats as Send.
   selectEditorContents(editor);
 
   try {
@@ -1210,8 +1178,13 @@ function isSecuredEditorText(editor, numberedSecrets) {
   return current.includes('{SC:') && !hasUnprotectedSecrets(editor, numberedSecrets);
 }
 
+// Lexical (WhatsApp Web, or any custom site) keeps its own model; interceptor.js updates it.
+function isLexicalEditor(editor) {
+  return editor?.getAttribute?.('data-lexical-editor') === 'true' || isWhatsAppEditor(editor);
+}
+
 function requestPageLexicalReplace(editor, text) {
-  if (!isWhatsAppEditor(editor)) return false;
+  if (!isLexicalEditor(editor)) return false;
   const doc = editor.ownerDocument || document;
   const win = doc.defaultView || window;
   const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -1244,7 +1217,7 @@ function requestPageLexicalReplace(editor, text) {
 }
 
 function requestPageLexicalReplaceMessage(editor, text) {
-  if (!isWhatsAppEditor(editor)) return Promise.resolve(false);
+  if (!isLexicalEditor(editor)) return Promise.resolve(false);
   const doc = editor.ownerDocument || document;
   const win = doc.defaultView || window;
   const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -1473,13 +1446,26 @@ function applyBundleToEditor(editor, numberedSecrets, url) {
 }
 
 async function applyBundleToEditorAsync(editor, numberedSecrets, url) {
-  if (editor?.isContentEditable && isWhatsAppEditor(editor)) {
+  // Arm the page-world network fallback before touching the editor: some editors (CKEditor 5)
+  // run the app's Enter handler for inserted line breaks and send mid-replacement.
+  postFetchReplace(numberedSecrets, url);
+  let replaced;
+  if (editor?.isContentEditable && isLexicalEditor(editor)) {
     const text = applyBundleToText(getEditorText(editor), numberedSecrets, url, editor);
-    const replaced = await replaceLexicalTextAsync(editor, text, numberedSecrets);
+    replaced = await replaceLexicalTextAsync(editor, text, numberedSecrets) && !hasUnprotectedSecrets(editor, numberedSecrets);
     updateDiscordEditorSensitivity(editor);
-    return replaced && !hasUnprotectedSecrets(editor, numberedSecrets);
+  } else {
+    if (editor?.isContentEditable) {
+      // Model-driven editors pick up a programmatic DOM selection on the next selectionchange
+      // task; inserting before that writes at the stale caret instead of replacing the text.
+      focusEditor(editor);
+      selectEditorContents(editor);
+      await new Promise(r => setTimeout(r, 0));
+    }
+    replaced = applyBundleToEditor(editor, numberedSecrets, url);
   }
-  return applyBundleToEditor(editor, numberedSecrets, url);
+  if (!replaced) postFetchReplace([], ''); // disarm: the message is not sent
+  return replaced;
 }
 
 // ─── Auto-replace (no modal) ──────────────────────────────────────────────────
@@ -1488,7 +1474,7 @@ async function autoReplaceAll(editor, secrets) {
   const ttl = settings?.ttl;
 
   try {
-    const { numbered, bundleText } = buildBundle(secrets);
+    const { numbered, bundleText } = buildBundle(secrets, getEditorText(editor));
     const resp = await secureOne(bundleText, ttl);
     if (!resp?.success) {
       showModal(secrets, editor);
@@ -1504,7 +1490,6 @@ async function autoReplaceAll(editor, secrets) {
       showManualSendHint(editor, detail ? `Secret was not replaced (${detail}).` : 'Secret was not replaced. Message not sent.');
       return;
     }
-    postFetchReplace(numbered, resp.url);
     setTimeout(retriggerSend, 80);
   } catch {
     hideButtonProgress();
@@ -1631,7 +1616,7 @@ function triggerScan(editor, button, keyEvent, form = null, submitter = null, pr
 
   // Strip our own footer before scanning so the SecNote URL (which contains
   // high-entropy strings) never triggers another replacement cycle.
-  const secrets = precomputedSecrets ?? findSecrets(stripSecNoteFooter(text), settings?.enabledPatterns, settings);
+  const secrets = precomputedSecrets ?? findSecrets(maskSecNoteFooter(text), settings?.enabledPatterns, settings);
   if (secrets.length === 0) {
     if (hasSendAction) retriggerSend();
     else pendingSend = null;

@@ -1,5 +1,8 @@
 'use strict';
 
+// Argon2id for the SecNote proof-of-work; byte-identical copy of secure-notes website/argon2.js.
+importScripts('vendor/argon2.js');
+
 const te = new TextEncoder();
 const td = new TextDecoder();
 
@@ -8,7 +11,16 @@ const DEFAULT_TTL = 86400;
 const HARD_MAX_PLAINTEXT_BYTES = 1024 * 1024;
 const DEFAULT_MAX_PLAINTEXT_BYTES = 32 * 1024;
 const MAX_RESPONSE_BYTES = 64 * 1024;
-const MAX_POW_BITS = 28;
+// Client acceptance ranges from secure-notes docs/pow-spec.md §6; there is no other scheme.
+const POW_ALG = 'argon2id-leading-zero-bits';
+const POW_SALT_DOMAIN = 'secnote-pow-argon2id-v1';
+const POW_NONCE_BYTES = 8;
+const MAX_POW_BITS = 12;
+const MAX_POW_ROUNDS = 16;
+const MAX_POW_M_KIB = 65536;
+const MAX_POW_T = 8;
+const MAX_POW_P = 4;
+const REQUEST_ID_BYTES = 16;
 const AES_KEY_BYTES = 32;
 const AES_GCM_IV_BYTES = 12;
 const AES_GCM_TAG_BYTES = 16;
@@ -27,6 +39,7 @@ const BUILTIN_CONTENT_SCRIPT_MATCHES = [
   'https://web.telegram.org/*',
   'https://teams.live.com/*',
   'https://web.whatsapp.com/*',
+  'https://*/owa/*',
   'https://*/*/owa/*',
 ];
 
@@ -87,68 +100,8 @@ const DEFAULTS = {
   statSensitivity: 'medium',
 };
 
-// SHA-256 (synchronous pure JS; needed for the PoW inner loop).
-const SHA256_K = new Uint32Array([
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
-  0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
-  0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
-  0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-  0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-  0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
-  0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5,
-  0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
-  0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-]);
-
-function sha256Sync(bytes) {
-  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
-  const msg = new Uint8Array(paddedLen);
-  msg.set(bytes);
-  msg[bytes.length] = 0x80;
-  const dv = new DataView(msg.buffer);
-  dv.setUint32(paddedLen - 8, Math.floor((bytes.length * 8) / 2 ** 32) >>> 0, false);
-  dv.setUint32(paddedLen - 4, (bytes.length * 8) >>> 0, false);
-
-  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
-  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
-  const W = new Uint32Array(64);
-  const rotr = (x, n) => (x >>> n) | (x << (32 - n));
-
-  for (let blk = 0; blk < paddedLen; blk += 64) {
-    for (let i = 0; i < 16; i++) W[i] = dv.getUint32(blk + i * 4, false);
-    for (let i = 16; i < 64; i++) {
-      const s0 = rotr(W[i - 15], 7) ^ rotr(W[i - 15], 18) ^ (W[i - 15] >>> 3);
-      const s1 = rotr(W[i - 2], 17) ^ rotr(W[i - 2], 19) ^ (W[i - 2] >>> 10);
-      W[i] = (W[i - 16] + s0 + W[i - 7] + s1) >>> 0;
-    }
-    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
-    for (let i = 0; i < 64; i++) {
-      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-      const ch = (e & f) ^ (~e & g);
-      const t1 = (h + S1 + ch + SHA256_K[i] + W[i]) >>> 0;
-      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const t2 = (S0 + maj) >>> 0;
-      h = g; g = f; f = e; e = (d + t1) >>> 0;
-      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
-    }
-    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0;
-    h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
-    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0;
-    h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
-  }
-
-  const hash = new Uint8Array(32);
-  const hv = new DataView(hash.buffer);
-  [h0, h1, h2, h3, h4, h5, h6, h7].forEach((v, i) => hv.setUint32(i * 4, v, false));
-  return hash;
+async function sha256(...parts) {
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', concat(...parts)));
 }
 
 function concat(...arrays) {
@@ -269,16 +222,16 @@ function apiUrl(base, path) {
   return new URL(path, `${base}/`).toString();
 }
 
-async function readLimitedText(response, maxBytes = MAX_RESPONSE_BYTES) {
+async function readLimitedBytes(response, maxBytes = MAX_RESPONSE_BYTES) {
   const contentLength = response.headers.get('content-length');
   if (contentLength && Number.parseInt(contentLength, 10) > maxBytes) {
     throw new Error('response too large');
   }
 
   if (!response.body || typeof response.body.getReader !== 'function') {
-    const text = await response.text();
-    if (te.encode(text).length > maxBytes) throw new Error('response too large');
-    return text;
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.length > maxBytes) throw new Error('response too large');
+    return bytes;
   }
 
   const reader = response.body.getReader();
@@ -301,7 +254,7 @@ async function readLimitedText(response, maxBytes = MAX_RESPONSE_BYTES) {
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return td.decode(bytes);
+  return bytes;
 }
 
 async function importEd25519VerifyKey(pubkeyB64) {
@@ -314,12 +267,17 @@ async function importEd25519VerifyKey(pubkeyB64) {
   );
 }
 
-async function verifyResponseSignature(response, text, pubkeyB64) {
-  const sigB64 = response.headers.get('x-secnote-sig');
+// x-secnote-sig-v2 (secure-notes README "Response signing"): binds the body to this request's
+// method, path+query, fresh request id and body hash, so a signed response cannot be replayed
+// for another request. The body-only legacy x-secnote-sig is never accepted.
+async function verifyResponseSignature(response, bytes, pubkeyB64, context) {
+  const sigB64 = response.headers.get('x-secnote-sig-v2');
   if (!sigB64) throw new Error('response signature missing');
   const sigBytes = fromB64u(sigB64, 64, 'response signature');
   const verifyKey = await importEd25519VerifyKey(pubkeyB64);
-  const valid = await crypto.subtle.verify({ name: 'Ed25519' }, verifyKey, sigBytes, te.encode(text));
+  const prefix = te.encode(`secnote-response-v2\n${context.method}\n${context.target}\n` +
+    `${context.requestId}\n${context.requestHash}\n${response.status}\n`);
+  const valid = await crypto.subtle.verify({ name: 'Ed25519' }, verifyKey, sigBytes, concat(prefix, bytes));
   if (!valid) throw new Error('response signature invalid');
 }
 
@@ -330,29 +288,38 @@ async function fetchJson(url, fetchOptions = {}, options = {}) {
     timeoutMs = 7000,
   } = options;
 
+  const target = new URL(url);
+  const context = {
+    method: String(fetchOptions.method || 'GET').toUpperCase(),
+    target: target.pathname + target.search,
+    requestId: toB64u(crypto.getRandomValues(new Uint8Array(REQUEST_ID_BYTES))),
+    requestHash: toB64u(await sha256(te.encode(fetchOptions.body || ''))),
+  };
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, {
       ...fetchOptions,
+      headers: { ...fetchOptions.headers, 'x-secnote-request-id': context.requestId },
       cache: 'no-store',
       credentials: 'omit',
       referrerPolicy: 'no-referrer',
       redirect: 'error',
       signal: controller.signal,
     });
-    const text = await readLimitedText(response);
+    const bytes = await readLimitedBytes(response);
 
     if (verificationPubkeyB64) {
-      await verifyResponseSignature(response, text, verificationPubkeyB64);
+      await verifyResponseSignature(response, bytes, verificationPubkeyB64, context);
     } else if (!allowUnsigned) {
       throw new Error('server signing key not configured');
     }
 
     let body = null;
-    if (text) {
+    if (bytes.length) {
       try {
-        body = JSON.parse(text);
+        body = JSON.parse(td.decode(bytes));
       } catch {
         body = null;
       }
@@ -394,13 +361,24 @@ function selectEffectiveTtl(requested, limits) {
   return requestedTtl;
 }
 
+function checkPowInt(value, min, max, name) {
+  if (!Number.isInteger(value) || value < min || value > max) throw new Error(`invalid PoW ${name}`);
+  return value;
+}
+
 function validateInit(body) {
   if (!body?.ok || !body?.pow?.challenge) throw new Error('Unexpected server response during init');
-
-  const bits = body.pow.bits;
-  if (!Number.isInteger(bits) || bits < 1 || bits > MAX_POW_BITS) {
-    throw new Error('invalid PoW difficulty');
+  if (body.pow.alg !== POW_ALG) {
+    throw new Error('unsupported PoW scheme; this server needs a SecNote version with Argon2id proof-of-work');
   }
+
+  const bits = checkPowInt(body.pow.bits, 1, MAX_POW_BITS, 'difficulty');
+  const rounds = checkPowInt(body.pow.rounds, 1, MAX_POW_ROUNDS, 'rounds');
+  const params = body.pow.params || {};
+  const p = checkPowInt(params.p, 1, MAX_POW_P, 'parallelism');
+  const m = checkPowInt(params.m_kib, 8 * p, MAX_POW_M_KIB, 'memory');
+  const t = checkPowInt(params.t, 1, MAX_POW_T, 'time');
+  if (params.tag_bytes !== 32 || params.nonce_bytes !== POW_NONCE_BYTES) throw new Error('unsupported PoW parameters');
 
   const challenge = body.pow.challenge;
   if (typeof challenge !== 'string' || !CHALLENGE_RE.test(challenge)) {
@@ -413,34 +391,41 @@ function validateInit(body) {
     throw new Error('invalid PoW expiry');
   }
 
-  return { challenge, bits, expiresAt, limits: body.limits || {} };
+  return { challenge, bits, rounds, m, t, p, expiresAt, limits: body.limits || {} };
 }
 
-async function solvePoW(challenge, bits, expiresAt, ttl, blobB64) {
-  const challengeBytes = fromB64u(challenge, 24, 'PoW challenge');
+// secure-notes docs/pow-spec.md §4: `rounds` distinct 8-byte nonces whose
+// Argon2id(nonce, SHA-256(domain ‖ challenge ‖ SHA-256(ttl_be64 ‖ blob))) tags start with `bits` zero bits.
+async function solvePoW(init, ttl, blobB64) {
+  const challengeBytes = fromB64u(init.challenge, 24, 'PoW challenge');
   const ttlBuf = new Uint8Array(8);
   const ttlDv = new DataView(ttlBuf.buffer);
   ttlDv.setUint32(0, Math.floor(ttl / 0x100000000) >>> 0, false);
   ttlDv.setUint32(4, ttl >>> 0, false);
-  const payloadHash = sha256Sync(concat(ttlBuf, te.encode(blobB64)));
+  const payloadHash = await sha256(ttlBuf, te.encode(blobB64));
+  const salt = await sha256(te.encode(POW_SALT_DOMAIN), challengeBytes, payloadHash);
+  const opts = { m: init.m, t: init.t, p: init.p, tagLength: 32, maxMemoryKib: init.m };
 
-  const CHUNK = 500;
+  const solutions = [];
   let counter = 0;
-
-  while (true) {
-    for (let i = 0; i < CHUNK; i++) {
-      const nonce = new Uint8Array(8);
+  try {
+    while (solutions.length < init.rounds) {
+      const nonce = new Uint8Array(POW_NONCE_BYTES);
       const nv = new DataView(nonce.buffer);
       nv.setUint32(0, counter >>> 0, true);
       nv.setUint32(4, Math.floor(counter / 0x100000000) >>> 0, true);
       counter++;
-      if (hasLeadingZeroBits(sha256Sync(concat(challengeBytes, nonce, payloadHash)), bits)) {
-        return toB64u(nonce);
+      if (hasLeadingZeroBits(SecNoteArgon2.argon2id(nonce, salt, opts), init.bits)) solutions.push(nonce);
+      // One evaluation takes ~15 ms at 4 MiB: yield so the worker stays responsive.
+      if (counter % 4 === 0) {
+        if (Date.now() >= init.expiresAt * 1000) throw new Error('PoW challenge expired');
+        await new Promise(r => setTimeout(r, 0));
       }
     }
-    if (Date.now() >= expiresAt * 1000) throw new Error('PoW challenge expired');
-    await new Promise(r => setTimeout(r, 0));
+  } finally {
+    SecNoteArgon2.releaseMemory();
   }
+  return toB64u(concat(...solutions));
 }
 
 function hasLeadingZeroBits(bytes, bits) {
@@ -606,7 +591,7 @@ async function registerCustomContentScripts(customRules) {
     excludeMatches: BUILTIN_CONTENT_SCRIPT_MATCHES,
     runAt: 'document_start',
     allFrames: true,
-    matchAboutBlank: true,
+    // registerContentScripts has no matchAboutBlank; matchOriginAsFallback covers about:/blob: frames.
     matchOriginAsFallback: true,
     persistAcrossSessions: true,
   };
@@ -615,7 +600,7 @@ async function registerCustomContentScripts(customRules) {
     {
       id: CUSTOM_INTERCEPTOR_SCRIPT_ID,
       ...base,
-      js: ['dist/secretDetector.js', 'interceptor.js'],
+      js: ['interceptor.js'],
       world: 'MAIN',
     },
     {
@@ -738,6 +723,7 @@ async function testEndpoint(rawEndpoint, pinnedKey = null) {
     isTrusted,
     pinMatch,
     bits: init.bits,
+    rounds: init.rounds,
     ttls: Array.isArray(init.limits?.ttls) ? init.limits.ttls : TTL_OPTIONS,
   };
 }
@@ -783,7 +769,7 @@ async function createSecureNote(text, rawApiEndpoint, ttl, pinPubkey = true) {
   const maxBlob = Number.isInteger(init.limits?.max_blob_bytes) ? init.limits.max_blob_bytes : null;
   if (maxBlob && blobBytes > maxBlob) throw new Error(`Encrypted secret exceeds server limit of ${maxBlob.toLocaleString()} bytes`);
 
-  const nonce = await solvePoW(init.challenge, init.bits, init.expiresAt, effectiveTtl, blobB64);
+  const nonce = await solvePoW(init, effectiveTtl, blobB64);
   const { response: createRes, body: result } = await fetchJson(
     apiUrl(apiEndpoint, '/api/v1/notes'),
     {

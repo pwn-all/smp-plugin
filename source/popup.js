@@ -11,7 +11,7 @@ const TTL_LABELS = {
 
   const settings = await new Promise(r =>
     chrome.runtime.sendMessage({ action: 'getSettings' }, r)
-  );
+  ) || {}; // service worker not ready: render "not configured" instead of throwing
 
   const dot        = document.getElementById('dot');
   const statusText = document.getElementById('statusText');

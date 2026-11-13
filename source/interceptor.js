@@ -42,56 +42,10 @@
     return isDiscordHost() || isSlackHost() || isTelegramHost() || isTeamsHost() || isWhatsAppHost();
   }
 
-  // Matches SecNote-protected placeholders in the form `{SC:...}` so they are not re-processed as raw secrets.
-  const ALREADY_PROTECTED_RE = /^\{SC:[^}]+\}$/;
-  const FOOTER_MARKERS = [
-    '\n**One-time view of secrets:**',
-    '\n**One-time view of secrets:',
-    '\nOne-time view of secrets:',
-    '\nOne-time view:',
-  ];
-  const STAT_ENTROPY_MAP = { low: 4.0, medium: 3.5, high: 3.0 };
-  let settings = null;
+  // Secret detection lives in bridge.js (isolated world). Chromium injects a content-script file
+  // once per frame, into the first world that lists it, so the detector cannot run in both worlds;
+  // bridge.js marks the composer with data-secnote-sensitive="1" while it holds a secret.
   let lastFocusedEditor = null;
-
-  function findSecrets(text) {
-    const detector = globalThis.SecNoteSecretDetector;
-    if (!detector?.findSecrets) return [];
-    const enabled = Array.isArray(settings?.enabledPatterns) ? new Set(settings.enabledPatterns) : null;
-    const statEnabled = settings?.statEnabled !== false;
-    const sensitivity = settings?.statSensitivity ?? 'medium';
-    const minEntropy = STAT_ENTROPY_MAP[sensitivity] ?? 3.5;
-    const statisticalTier = {
-      enabled: statEnabled && (!enabled || enabled.has('high_entropy_token')),
-      minEntropy,
-      minEntropyWithContext: Math.min(minEntropy, 3.0),
-    };
-    return detector
-      .findSecrets(text, { maxInputChars: 250_000, statisticalTier })
-      .filter(s => !enabled || enabled.has(s.id) || (s.id === 'inline_credential' && enabled.has('high_entropy_token')))
-      .filter(s => !ALREADY_PROTECTED_RE.test(s.value));
-  }
-
-  function stripSecNoteFooter(text) {
-    let first = -1;
-    for (const marker of FOOTER_MARKERS) {
-      const idx = text.indexOf(marker);
-      if (idx !== -1 && (first === -1 || idx < first)) first = idx;
-    }
-    return first === -1 ? text : text.slice(0, first);
-  }
-
-  function getEditorText(editor) {
-    if (!editor) return '';
-    if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') return editor.value || '';
-    return editor.innerText || editor.textContent || '';
-  }
-
-  function getEditorSecrets(editor) {
-    const text = stripSecNoteFooter(getEditorText(editor));
-    if (!text.trim()) return [];
-    return findSecrets(text);
-  }
 
   function isPlainSendEnter(event) {
     return event.key === 'Enter' &&
@@ -494,7 +448,6 @@
   }
 
   document.addEventListener('secnote-whatsapp-lexical-replace', event => {
-    if (!isWhatsAppHost()) return;
     const editor = isWhatsAppEditor(event.target)
       ? event.target
       : event.target?.closest?.('[contenteditable="true"][data-lexical-editor="true"]');
@@ -551,12 +504,10 @@
     if (event.source !== window) return;
     if (event.origin !== window.location.origin) return;
     if (event.data?.__secnote !== 'whatsappLexicalReplace') return;
-    if (!isWhatsAppHost()) return;
     handleWhatsAppLexicalReplaceRequest(event.data.id || '', event.data.text || '', null);
   }, true);
 
   document.addEventListener('secnote-whatsapp-lexical-replace-message', event => {
-    if (!isWhatsAppHost()) return;
     const editor = isWhatsAppEditor(event.target)
       ? event.target
       : event.target?.closest?.('[contenteditable="true"][data-lexical-editor="true"]');
@@ -582,11 +533,7 @@
   function shouldBlock(editor) {
     if (!editor) return null;
     if (allowOnce(editor)) return null;
-    if (editor.dataset.secnoteSensitive === '1') return [];
-    const secrets = getEditorSecrets(editor);
-    if (secrets.length === 0) return null;
-    editor.dataset.secnoteSensitive = '1';
-    return secrets;
+    return editor.dataset.secnoteSensitive === '1' ? [] : null;
   }
 
   function blockAndNotify(event, editor, secrets) {
@@ -734,10 +681,6 @@
   window.addEventListener('message', e => {
     if (e.source !== window) return;
     if (!e.data) return;
-    if (e.data?.__secnote_settings === true) {
-      settings = e.data.settings || null;
-      return;
-    }
     if (e.data?.__secnote_fetch_replace !== true) return;
     if (pendingFetchReplace) {
       pendingFetchReplace._cancelled = true;
@@ -985,7 +928,7 @@
   }
 
   function replaceProtectedMessageBody(body, pending) {
-    if (!pending || !isPatchableMessageHost()) return null;
+    if (!pending) return null;
 
     if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) {
       const raw = body.toString();
@@ -1028,9 +971,11 @@
     }
   }
 
+  // Armed by bridge.js only after the user chose Secure & Send, on any site this script runs on:
+  // apps whose editor model ignores the DOM replacement still send placeholders, not the secret.
   function replaceProtectedPayload(payload) {
     const pending = pendingFetchReplace;
-    if (!pending || !isPatchableMessageHost()) return null;
+    if (!pending) return null;
 
     const bodyReplacement = replaceProtectedMessageBody(payload, pending);
     if (bodyReplacement !== null) return bodyReplacement;

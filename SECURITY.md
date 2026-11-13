@@ -49,19 +49,20 @@ The generated SecNote URL is a bearer secret until first successful view or expi
 |---|---|---|
 | AES-GCM | 256-bit key, 96-bit random IV | Symmetric encryption of note plaintext |
 | SHA-256 | — | View token: `SHA-256(encryptionKey)` sent to server as a deletion proof |
-| Ed25519 | Server keypair | Server signs every API response; extension verifies before trusting |
+| Ed25519 | Server keypair | Server signs every API response; the extension sends a fresh 16-byte `x-secnote-request-id` and accepts only `x-secnote-sig-v2`, which binds the body to the method, path and query, request id, request body hash and status. The body-only legacy `x-secnote-sig` is never accepted, so a recorded response cannot be replayed for another request |
 
 The key derivation is direct random generation (`crypto.getRandomValues`). There is no password-based KDF; until first successful view or expiry, the link itself is the secret.
 
 ### Proof-of-Work
 
-Before creating a note the client must find a nonce such that:
+SecNote's `argon2id-leading-zero-bits` scheme ([secure-notes docs/pow-spec.md](https://github.com/pwn-all/secure-notes/blob/main/docs/pow-spec.md)). Before creating a note the client must find `rounds` distinct 8-byte nonces such that
 
 ```
-SHA-256(challenge ‖ nonce)[0..difficulty_bits] === 0…0
+salt = SHA-256("secnote-pow-argon2id-v1" ‖ challenge ‖ SHA-256(ttl_be64 ‖ blob))
+Argon2id(password = nonce, salt, m, t, p, 32-byte tag)[0..bits] === 0…0
 ```
 
-Difficulty is set by the server per-request (up to 28 bits). This limits the rate at which an unauthenticated client can create notes.
+The server sets the parameters per request; the extension refuses any other scheme and anything outside the specification's client ranges (bits 1–12, rounds 1–16, memory up to 64 MiB, t 1–8, p 1–4). At the server defaults (4 MiB, 4 bits × 4 rounds) a note costs about 64 Argon2id evaluations, about one second in the service worker. Argon2id comes from `vendor/argon2.js`, a byte-identical copy of the SecNote frontend's implementation, checked against SecNote's interoperability vector in `tests/`.
 
 ### Trust On First Use (TOFU)
 
@@ -86,7 +87,7 @@ The extension uses two distinct JavaScript execution contexts per tab:
 
 ### MAIN world (`interceptor.js`)
 
-Runs with direct access to the page's JavaScript environment. Required to intercept `fetch`, `XMLHttpRequest`, `WebSocket`, `sendBeacon`, and the WhatsApp Lexical editor's internal React state. Because it runs in the page context it shares the same trust level as page scripts.
+Runs with direct access to the page's JavaScript environment. Required to intercept `fetch`, `XMLHttpRequest`, `WebSocket`, `sendBeacon`, worker and port messages, and Lexical editors' internal state (WhatsApp Web, and Lexical composers on custom sites). It runs no secret detection: Chromium injects a content-script file once per frame, into the first world that lists it, so the detector lives in the isolated world and `bridge.js` marks a composer that holds a secret with `data-secnote-sensitive="1"`. The request-body patching is armed by `bridge.js` only after the user chose Secure & Send (or auto-replace ran), before the composer is edited, and works on every site the script runs on, including custom sites. Because it runs in the page context it shares the same trust level as page scripts.
 
 **Attack surface**: A page-level XSS, compromised page script, or malicious extension with DOM access can read secrets directly from the composer before SMP acts. SMP cannot protect against that class of attacker. The MAIN-world interceptor may briefly receive plaintext replacement values, but this does not materially increase exposure beyond the fact that the page already controls the editor. SMP limits blast radius by keeping encryption keys and SecNote API calls in the service worker, validating message origins, and keeping replacement state temporary.
 
@@ -121,11 +122,13 @@ Failure to enforce these checks would allow a cross-origin frame (ad iframe, emb
 
 ### Secret detector scope
 
-`dist/secretDetector.js` runs in both worlds and scans editor text. It deliberately skips:
+`dist/secretDetector.js` runs in the isolated world and scans editor text. It deliberately skips:
 
 - Fields with `autocomplete="current-password"` or `type="password"` (personal credentials)
 - Email input fields
 - Strings already containing `{SC:…}` placeholders (no re-encryption loops)
+- SecNote footer lines (`One-time view of secrets: <url>`); text typed after such a line is still scanned
+- Bare URLs (`see https://…`); URLs with embedded credentials or token parameters are still detected
 - Strings matching common test/example/placeholder patterns (reduces false positives)
 
 ### Data never sent to the SecNote server
@@ -140,6 +143,7 @@ Failure to enforce these checks would allow a cross-origin frame (ad iframe, emb
 - AES-256-GCM ciphertext of the note
 - `SHA-256(encryptionKey)` as a view token (cannot be reversed to recover the key)
 - The PoW solution for the server-issued challenge
+- A random 16-byte request id per request (response-signature freshness; not linked to the user)
 - A TTL preference
 
 ### Data sent to the messaging platform

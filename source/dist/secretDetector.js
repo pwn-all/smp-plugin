@@ -765,6 +765,10 @@ var SecNoteSecretDetector = (() => {
   }
   function isLikelyStandaloneCredentialValue(value) {
     if (isPlaceholder(value)) return false;
+    // A bare URL is a link, not a password: "see https://…", or "postgres://…" read as label
+    // "postgres" + value "//…". URLs carrying credentials or tokens are matched by
+    // connection_string, git_clone_cred, magic_link and the statistical URL-parameter scan.
+    if (/^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(value)) return false;
     if (isUuidOrHash(value, "")) return false;
     if (/^\d{5,12}$/.test(value)) {
       return !/^(\d)\1+$/.test(value);
@@ -799,8 +803,9 @@ var SecNoteSecretDetector = (() => {
       if (!key || !value) continue;
       const keyLower = key.toLowerCase().replace(/-/g, "_");
       if (!GENERIC_KEY_WORDS.has(keyLower)) continue;
-      const start = m.index + (m[0].length - m[0].trimStart().length);
-      hits.push({ fullMatch: m[0].trimStart(), key, value, start, end: m.index + m[0].length });
+      // start/end cover the value only, as in the RULES loop: replacing it keeps "key=".
+      const start = m.index + m[0].lastIndexOf(value);
+      hits.push({ fullMatch: m[0].trimStart(), key, value, start, end: start + value.length });
     }
     return hits;
   }
@@ -814,15 +819,13 @@ var SecNoteSecretDetector = (() => {
       if (!label || !value) continue;
       if (isNonSecretLabel(label)) continue;
       if (!isLikelyStandaloneCredentialValue(value)) continue;
-      const fullMatch = m[0].trim();
-      const leading = m[0].length - m[0].trimStart().length;
-      const trailing = m[0].length - m[0].trimEnd().length;
+      const start = m.index + m[0].lastIndexOf(value);
       hits.push({
-        fullMatch,
+        fullMatch: m[0].trim(),
         label,
         value,
-        start: m.index + leading,
-        end: m.index + m[0].length - trailing,
+        start,
+        end: start + value.length,
         confidence: languageAgnosticCredentialConfidence(value)
       });
     }

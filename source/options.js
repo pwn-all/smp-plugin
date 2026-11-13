@@ -568,7 +568,7 @@ document.getElementById('testBtn').addEventListener('click', async () => {
       if (Array.isArray(resp.ttls) && resp.ttls.length) {
         parts.push('TTLs ' + resp.ttls.map(v => `${Math.round(v / 3600)}h`).join(' / '));
       }
-      if (typeof resp.bits === 'number') parts.push(`PoW ${resp.bits} bits`);
+      if (typeof resp.bits === 'number') parts.push(`PoW Argon2id ${resp.bits} bits × ${resp.rounds}`);
       if (parts.length) result.append(' · ' + parts.join(' · '));
 
       result.className = 'ok';
@@ -661,7 +661,11 @@ document.getElementById('saveBtn').addEventListener('click', async () => {
         showSaveStatus(chrome.runtime.lastError.message || 'Failed to save settings', true);
         return;
       }
-      await sendMessage({ action: 'refreshContentScripts' }).catch(() => null);
+      const refreshed = await sendMessage({ action: 'refreshContentScripts' }).catch(() => null);
+      if (refreshed?.success === false) {
+        showSaveStatus(`Saved, but custom sites are inactive: ${refreshed.error}`, true);
+        return;
+      }
       showSaveStatus('✓ Saved');
     },
   );

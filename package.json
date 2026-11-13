@@ -1,0 +1,31 @@
+{
+  "name": "smp-plugin-tests",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "description": "Test harness for the SMP extension in source/. The extension itself has no build step or runtime dependencies.",
+  "scripts": {
+    "test": "node --test tests/*.test.cjs",
+    "test:e2e": "node tests/e2e/run.cjs"
+  },
+  "devDependencies": {
+    "@lexical/plain-text": "0.53.0",
+    "ckeditor5": "49.1.0",
+    "esbuild": "0.28.2",
+    "lexical": "0.53.0",
+    "playwright": "1.56.1",
+    "prosemirror-commands": "1.7.2",
+    "prosemirror-history": "1.5.1",
+    "prosemirror-keymap": "1.2.3",
+    "prosemirror-model": "1.25.13",
+    "prosemirror-schema-basic": "1.2.5",
+    "prosemirror-state": "1.4.4",
+    "prosemirror-view": "1.42.9",
+    "quill": "2.0.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "roosterjs": "9.62.0",
+    "slate": "0.147.4",
+    "slate-history": "0.144.0",
+    "slate-react": "0.147.6"
+  }
+}
