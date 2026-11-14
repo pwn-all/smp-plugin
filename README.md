@@ -197,9 +197,14 @@ The extension never reads cookies, browsing history, or any content beyond the t
 | Payments | Stripe secret key, Stripe webhook secret |
 | Communication | Slack API token, Slack webhook, Telegram bot token, Discord bot token, Mailchimp API key, Docker Hub token |
 | Auth | JWT, Bearer token, TOTP URI (`otpauth://`), TOTP / 2FA secret, magic link |
-| Credentials | Inline SSH key, Git clone with credentials, CLI password flag, connection string |
+| Credentials | Inline SSH key, Git clone with credentials, connection string, passwords on command lines (`--password=`, mysql `-pVALUE`, `sshpass -p`, `redis-cli -a`, `curl -u user:pass`; not `-p` ports and paths) |
 | Cryptography | PEM private key |
-| Generic | Password, API key / secret, auth token, generic secret, credential pair, sensitive key/value, language-agnostic credential (`label: value` in any language), license / product key (two forms), high-entropy token |
+| Generic | Password (the word *password* in 20+ languages: `пароль от почты: …`, `Kennwort lautet …`, `密码：…`), PIN code, API key / secret, auth token, generic secret, credential pair, sensitive key/value, language-agnostic credential, license / product key (two forms), high-entropy token |
+
+
+**How the generic tiers decide.** A *language-agnostic credential* is a `label value` or `label: value` line. Under any label the value must look like a typed password: letters and digits, three character classes including a lower-case letter, not words joined by separators. A PIN, a code or a weaker value counts only under a label that names a credential in some language (`Код: 482913`, `PIN: 4821`, `Код подтверждения: 739204`). The *high-entropy* tier needs 12+ characters of all four classes, or 8+ characters of letters and digits next to a credential word. Its entropy bar is 85% of the most a string of that length can have, 75% next to a credential word: Shannon entropy over a string's own characters cannot exceed log2(length), so a fixed 3.5-bit bar used to reject most random 12-character passwords. No tier treats these as secrets: e-mail addresses, links, host names, paths, file names, versions, dates, @handles, wallet addresses, `sha512-…` digests, or words joined by separators (branch names, slugs, `COVID-19`). Sentence punctuation after a value (`…is Hunter2-Corp.`) and a closing quote or bracket are not part of the secret.
+
+`tests/fixtures/detector-corpus.cjs` holds the labelled messages: about 100 leaks and 130 ordinary messages in a dozen languages, with no false alarm and no miss allowed. `tests/detector.test.cjs` also generates passwords and ordinary identifiers from a fixed seed and checks recall and false alarms of the keyword-free tiers.
 
 </details>
 

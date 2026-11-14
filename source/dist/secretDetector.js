@@ -124,6 +124,8 @@ var SecNoteSecretDetector = (() => {
     // __SECRET__
     /^@[A-Z_]+@$/,
     // @SECRET@
+    /^([*\u2022\u25CF\u00B7x#_.-])\1{3,}$/i,
+    // ********, ••••, xxxx: a masked value
     /^0{6,}$/,
     // 000000...
     /^1{4,}$/,
@@ -181,6 +183,62 @@ var SecNoteSecretDetector = (() => {
   function hasLetterAndDigit(v) {
     return /\p{L}/u.test(v) && /\p{N}/u.test(v);
   }
+  // Ordinary text that entropy and character classes mistake for a secret: addresses, links,
+  // hosts, paths, file names, versions, dates, handles, public crypto addresses.
+  var EMAIL_RE = /^(?:mailto:)?[\p{L}\p{N}._%+-]+@(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}$/u;
+  var URLISH_RE = /^(?:[a-z][a-z0-9+.-]*:\/\/|www\.|\/\/)/i;
+  var HOSTNAME_RE = /^(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}(?::\d{1,5})?(?:\/\S*)?$/u;
+  var PATH_RE = /^(?:~?\/|\.{1,2}\/|[A-Za-z]:\\|\\\\)/;
+  var FILE_RE = /\.(?:pdf|docx?|xlsx?|pptx?|od[tsp]|csv|txt|md|rtf|png|jpe?g|gif|webp|svg|heic|mp[34]|mov|zip|rar|7z|gz|tgz|tar|log|json|ya?ml|xml|html?|[cm]?js|tsx?|py|go|rs|java|kt|rb|php|sql|sh|ps1|exe|msi|dmg|apk|iso)$/i;
+  var VERSION_RE = /^v?\d+(?:\.\d+){1,3}(?:[-+][\p{L}\p{N}.]+)?$/iu;
+  var DATE_TIME_RE = /^(?:\d{1,4}[-./]\d{1,2}[-./]\d{1,4}(?:[T ]\d{1,2}:\d{2}(?::\d{2})?)?|\d{1,2}:\d{2}(?::\d{2})?)$/;
+  // @mention / #channel whose name reads as words ("@ivan.petrov", "#release-2026"), not "@QD2aAXNgr".
+  var HANDLE_RE = /^[@#](\p{L}[\p{L}\p{N}_.-]*)$/u;
+  function isHandle(v) {
+    const m = HANDLE_RE.exec(v);
+    if (!m) return false;
+    const name = m[1].replace(/\d+$/, "");
+    return WORD_PART_RE.test(name) || isWordyIdentifier(name);
+  }
+  var CRYPTO_ADDRESS_RE = /^(?:0x[a-fA-F0-9]{40}|(?:bc1|[13])[a-zA-HJ-NP-Z0-9]{25,62})$/;
+  // Subresource-integrity / package hashes: "sha512-…".
+  var DIGEST_RE = /^(?:sha(?:1|224|256|384|512)|md5)-[A-Za-z0-9+/]+=*$/i;
+  function isLinkOrAddress(v) {
+    return EMAIL_RE.test(v) || URLISH_RE.test(v);
+  }
+  function isOrdinaryShape(v) {
+    return isLinkOrAddress(v) || HOSTNAME_RE.test(v) || PATH_RE.test(v) || FILE_RE.test(v) || VERSION_RE.test(v) || DATE_TIME_RE.test(v) || isHandle(v) || CRYPTO_ADDRESS_RE.test(v) || DIGEST_RE.test(v);
+  }
+  // Words joined by separators (branch names, slugs, file stems, host parts, COVID-19): every part
+  // is a word, an abbreviation or a number. Typed secrets mix case and digits inside a part.
+  var WORD_PART_RE = /^(?:\p{Ll}{2,}|\p{Lu}\p{Ll}+|\p{Lu}?\p{Ll}{2,}\d{1,4}|\p{Lu}{2,6}|\p{Lu}?\d+|\p{Lu}\d{1,2}|\p{Ll}\d{1,3}|\p{Ll}+(?:\p{Lu}\p{Ll}+)+|(?:\p{Lu}\p{Ll}+){2,})$/u;
+  function isWordyIdentifier(v) {
+    const parts = v.split(/[-_./:\\]+/).filter(Boolean);
+    return parts.length >= 2 && parts.every((p) => WORD_PART_RE.test(p));
+  }
+  // Sentence punctuation after a value ("…is Hunter2-Corp.", "(password: X)") and the closing
+  // quote of a quoted value are not part of the secret.
+  var CLOSING_BRACKET = { ")": "(", "]": "[", "}": "{" };
+  function trimValueEnd(text, start, value) {
+    let v = value;
+    const quote = text[start - 1];
+    if (/["'`]/.test(quote ?? "") && v.length > 1 && v.endsWith(quote)) v = v.slice(0, -1);
+    for (; ; ) {
+      if (v.length > 4 && /[.,;:]$/.test(v)) {
+        v = v.slice(0, -1);
+        continue;
+      }
+      const open = CLOSING_BRACKET[v.slice(-1)];
+      if (open && v.split(open).length < v.split(v.slice(-1)).length) {
+        v = v.slice(0, -1);
+        continue;
+      }
+      return v;
+    }
+  }
+  // The word "password" in the languages people chat in. Words written with spaces stand alone;
+  // CJK ones are written next to other characters.
+  var PASSWORD_WORD = "(?:(?<![\\p{L}\\p{N}])(?:password|passwd|passcode|passphrase|pwd|парол(?:ь|я|ю|ем|и|ей)|heslo|hesla|hasło|haslo|passwort|kennwort|contraseña|contrasena|senha|clave|wachtwoord|lösenord|losenord|passord|adgangskode|salasana|jelszó|jelszo|şifre|sifre|parolă|lozinka|лозинка|гасло|κωδικός|סיסמ[הא]|mot de passe|mật khẩu|kata sandi|รหัสผ่าน)(?![\\p{L}\\p{N}])|密码|密碼|口令|パスワード|暗証番号|비밀번호|كلمة (?:المرور|السر)|पासवर्ड)";
   var RULES = [
     // ── Private keys (highest priority, beat everything) ──────────────────────
     {
@@ -271,7 +329,7 @@ var SecNoteSecretDetector = (() => {
       type: "JWT Token",
       severity: "high",
       priority: 85,
-      regex: /\b(eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/g,
+      regex: /\b(eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})(?![\w-])/g,
       valueGroup: 1,
       baseConfidence: 0.75,
       reason: "JWT (three-part base64url with eyJ headers)",
@@ -294,10 +352,10 @@ var SecNoteSecretDetector = (() => {
       type: "OpenAI API Key",
       severity: "critical",
       priority: 88,
-      regex: /\b(sk-proj-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{48})\b/g,
+      regex: /\b(sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{48})(?![\w-])/g,
       valueGroup: 1,
       baseConfidence: 0.97,
-      reason: "OpenAI API key (sk- or sk-proj- prefix)"
+      reason: "OpenAI API key (sk-proj-, sk-svcacct-, sk-admin- or legacy sk- prefix)"
     },
     // ── Anthropic API key ─────────────────────────────────────────────────────
     {
@@ -305,7 +363,7 @@ var SecNoteSecretDetector = (() => {
       type: "Anthropic API Key",
       severity: "critical",
       priority: 88,
-      regex: /\b(sk-ant-[A-Za-z0-9_-]{20,})\b/g,
+      regex: /\b(sk-ant-[A-Za-z0-9_-]{20,})(?![\w-])/g,
       valueGroup: 1,
       baseConfidence: 0.98,
       reason: "Anthropic API key (sk-ant- prefix)"
@@ -316,7 +374,7 @@ var SecNoteSecretDetector = (() => {
       type: "Google API Key",
       severity: "high",
       priority: 87,
-      regex: /\b(AIza[0-9A-Za-z_-]{35})\b/g,
+      regex: /\b(AIza[0-9A-Za-z_-]{35})(?![\w-])/g,
       valueGroup: 1,
       baseConfidence: 0.95,
       reason: "Google API key (AIza prefix + 35 chars)"
@@ -348,7 +406,7 @@ var SecNoteSecretDetector = (() => {
       type: "GitLab Personal Access Token",
       severity: "high",
       priority: 87,
-      regex: /\b(glpat-[0-9A-Za-z_-]{20,})\b/g,
+      regex: /\b(glpat-[0-9A-Za-z_-]{20,})(?![\w-])/g,
       valueGroup: 1,
       baseConfidence: 0.98,
       reason: "GitLab PAT (glpat- prefix)"
@@ -381,7 +439,7 @@ var SecNoteSecretDetector = (() => {
       type: "Docker Hub Token",
       severity: "high",
       priority: 87,
-      regex: /\b(dckr_pat_[A-Za-z0-9_-]{20,})\b/g,
+      regex: /\b(dckr_pat_[A-Za-z0-9_-]{20,})(?![\w-])/g,
       valueGroup: 1,
       baseConfidence: 0.98,
       reason: "Docker Hub personal access token (dckr_pat_ prefix)"
@@ -421,7 +479,7 @@ var SecNoteSecretDetector = (() => {
       type: "Telegram Bot Token",
       severity: "high",
       priority: 86,
-      regex: /\b([0-9]{8,10}:[A-Za-z0-9_-]{34,46})\b/g,
+      regex: /\b([0-9]{8,10}:[A-Za-z0-9_-]{34,46})(?![\w-])/g,
       valueGroup: 1,
       baseConfidence: 0.9,
       reason: "Telegram bot token (numeric ID:base64url format)"
@@ -432,10 +490,10 @@ var SecNoteSecretDetector = (() => {
       type: "Discord Bot Token",
       severity: "high",
       priority: 86,
-      regex: /\b([MN][A-Za-z\d]{23}\.[\w-]{6}\.[\w-]{27,})\b/g,
+      regex: /\b([MNO][A-Za-z\d]{23,25}\.[\w-]{6}\.[\w-]{27,})(?![\w-])/g,
       valueGroup: 1,
       baseConfidence: 0.9,
-      reason: "Discord bot token (MN prefix, dot-separated structure)"
+      reason: "Discord bot token (base64 bot id starting M/N/O, dot-separated structure)"
     },
     // ── Bearer token ─────────────────────────────────────────────────────────
     {
@@ -548,23 +606,42 @@ var SecNoteSecretDetector = (() => {
       type: "Slack API Token",
       severity: "high",
       priority: 87,
-      regex: /\b(xox[bpars]-[0-9A-Za-z-]{10,})\b/g,
+      regex: /\b(xox[bpars]-[0-9A-Za-z-]{10,})(?![\w-])/g,
       valueGroup: 1,
       baseConfidence: 0.97,
       reason: "Slack API token (xoxb/xoxp/xoxa/xoxr/xoxs prefix)"
     },
-    // ── CLI password flags (--password=, --passwd=, -p, -P) ──────────────────
+    // ── Passwords on command lines ────────────────────────────────────────────
+    // "-p VALUE" with a space is a port (ssh, docker), a path (mkdir -p) or a prompt (mysql -p db),
+    // and -P is a port: only the forms below carry a password.
     {
       id: "cli_password_flag",
       type: "CLI Password Flag",
       severity: "high",
       priority: 75,
-      // Matches: --password=val, --password val, -p val, -P val (space), -pVal (no space)
-      regex: /(?:--(?:password|passwd)(?:=|\s+)|(?:^|[\s;|&`(])-[pP][ \t]*)["'`]?([^\s"'`]{4,256})["'`]?/gm,
+      keyword: true,
+      // --password=val / --password val (any tool); mysql-style -pVAL glued to the flag
+      regex: /(?:--(?:password|passwd|pass)(?:=|[ \t]+)|(?:^|[\s;|&`(])-p(?=[^\s\-/.~"'`]))["'`]?([^\s"'`]{4,256})/gm,
       valueGroup: 1,
       minEntropy: 2.5,
       baseConfidence: 0.75,
-      reason: "Password passed as CLI flag (--password, --passwd, -p, or -P)",
+      reason: "Password passed on a command line (--password, mysql -pVALUE)",
+      validator(value) {
+        return !/^\d+$/.test(value);
+      }
+    },
+    {
+      id: "cli_password_flag",
+      type: "CLI Password Flag",
+      severity: "high",
+      priority: 75,
+      keyword: true,
+      // sshpass -p VAL, redis-cli … -a VAL, curl … -u user:VAL
+      regex: /(?:\bsshpass[ \t]+-p[ \t]*|\bredis-cli\b[^\r\n]*?[ \t]-a[ \t]+|\bcurl\b[^\r\n]*?[ \t](?:-u|--user)[ \t]+["'`]?[^\s:"'`]+:)["'`]?([^\s"'`]{4,256})/gm,
+      valueGroup: 1,
+      minEntropy: 2.5,
+      baseConfidence: 0.8,
+      reason: "Password passed on a command line (sshpass -p, redis-cli -a, curl -u user:password)",
       validator(value) {
         return !/^\d+$/.test(value);
       }
@@ -610,21 +687,53 @@ var SecNoteSecretDetector = (() => {
       // Priority 55 (above the generic ≤50 threshold in adjustConfidence) so the
       // keyword "password" alone carries enough signal — no entropy/length penalties.
       priority: 55,
-      // Handles tight ("password: value"), natural-language with colon/equals
-      // ("temp password for our login panel: value"), and "is/was" forms
-      // ("my password is KeliNotoRun123!").
-      regex: /(?:^|[\s,;({])(?:password|passwd|pwd|pass)\b[^=:\r\n]{0,80}?(?:[:=][ \t]*|[ \t]+(?:is|was|:)[ \t]*)["'`]?(\S{4,256})["'`]?/gim,
+      keyword: true,
+      // "password: X", "my password is X", "temp password for our login panel: X",
+      // "пароль от почты: X", "Kennwort lautet X", "密码：X", "pass: X" (not "pass this on: …").
+      regex: new RegExp(String.raw`(?:${PASSWORD_WORD}[^=:：\r\n]{0,80}?|(?<![\p{L}\p{N}])pass(?=[ \t]*[:=：]))(?:[ \t]*[:=：][ \t]*|[ \t]+(?:is|was|lautet|ist|est|es|é|это)[ \t]+|[ \t]*[—–][ \t]*|[ \t]+-[ \t]+)["'\x60]?(\S{4,256})`, "giu"),
       valueGroup: 1,
       minEntropy: 2,
       baseConfidence: 0.7,
       reason: "Password key/value assignment",
       validator(value) {
-        if (/^[A-Za-z]+$/.test(value)) return shannonEntropy(value) >= 3.5;
+        if (/^\p{L}+$/u.test(value)) return shannonEntropy(value) >= 3.5;
         return true;
       }
     },
     {
+      id: "password",
+      type: "Password",
+      severity: "high",
+      priority: 55,
+      keyword: true,
+      // "Password Hunter2!", "логин admin, пароль Hunter2!": the keyword right before the value.
+      regex: new RegExp(String.raw`${PASSWORD_WORD}[ \t]+["'\x60]?(\S{4,256})`, "giu"),
+      valueGroup: 1,
+      minEntropy: 2,
+      baseConfidence: 0.7,
+      reason: "Password right after the word password",
+      validator(value) {
+        return /[\p{N}\p{P}\p{S}]/u.test(value) && /\p{L}/u.test(value);
+      }
+    },
+    {
+      id: "password",
+      type: "PIN Code",
+      severity: "high",
+      priority: 55,
+      keyword: true,
+      // "PIN: 4821", "Пин от карты 4815", "pin code 7730": the word PIN, then 4-8 digits.
+      regex: /(?<![\p{L}\p{N}])(?:pin|pincode|pin-code|пин|пинкод|пин-код)(?![\p{L}\p{N}])[^\d\r\n]{0,30}?(?<![\p{N}])(\d{4,8})(?![\p{N}])/giu,
+      valueGroup: 1,
+      baseConfidence: 0.7,
+      reason: "PIN code next to the word PIN",
+      validator(value) {
+        return !/^(\d)\1+$/.test(value);
+      }
+    },
+    {
       id: "api_key",
+      keyword: true,
       type: "API Key / Secret",
       severity: "high",
       priority: 50,
@@ -636,6 +745,7 @@ var SecNoteSecretDetector = (() => {
     },
     {
       id: "token",
+      keyword: true,
       type: "Auth Token",
       severity: "high",
       priority: 50,
@@ -647,6 +757,7 @@ var SecNoteSecretDetector = (() => {
     },
     {
       id: "secret_generic",
+      keyword: true,
       type: "Secret / Credential",
       severity: "medium",
       priority: 40,
@@ -664,12 +775,13 @@ var SecNoteSecretDetector = (() => {
       type: "Credential Pair",
       severity: "high",
       priority: 30,
-      regex: /(?:^|[\r\n])([A-Za-z][A-Za-z0-9_-]{0,30})\s*:\s*([A-Za-z0-9!@#$%^&*_+\-=.]{8,127})/gm,
+      regex: /(?:^|[\r\n])(?!(?:subject|from|to|cc|bcc|reply-to|sender|date|re|fwd?|author|by|version|release|branch|commit|tag|build|model|file|path|url|link|host|server|site|website|e-?mail|mail|phone|tel|name|title|id|ref|order|invoice|ticket)[ \t]*:)([A-Za-z][A-Za-z0-9_-]{0,30})[ \t]*:[ \t]*([A-Za-z0-9!@#$%^&*_+\-=.]{8,127})/gim,
       valueGroup: 2,
       minEntropy: 3.2,
       baseConfidence: 0.62,
       reason: "Credential pair: identifier followed by complex password-like value",
       validator(value) {
+        if (isOrdinaryShape(value) || isWordyIdentifier(value)) return false;
         return /[A-Z]/.test(value) && /[a-z]/.test(value) && /[0-9]/.test(value);
       }
     }
@@ -754,31 +866,103 @@ var SecNoteSecretDetector = (() => {
     "year",
     "amount",
     "price",
-    "total"
+    "total",
+    "sum",
+    "email",
+    "mail",
+    "from",
+    "to",
+    "cc",
+    "bcc",
+    "subject",
+    "re",
+    "fwd",
+    "author",
+    "version",
+    "release",
+    "branch",
+    "commit",
+    "tag",
+    "model",
+    "file",
+    "path",
+    "url",
+    "link",
+    "host",
+    "server",
+    "site",
+    "website",
+    "name",
+    "iban",
+    "swift",
+    "bic",
+    "\u0438\u0442\u043E\u0433\u043E",
+    "\u0441\u0443\u043C\u043C\u0430",
+    "\u0442\u0435\u043B\u0435\u0444\u043E\u043D",
+    "\u0442\u0435\u043B",
+    "\u0438\u043D\u043D",
+    "\u043A\u043F\u043F",
+    "\u043E\u0433\u0440\u043D",
+    "\u0431\u0438\u043A",
+    "\u0441\u0447\u0435\u0442",
+    "\u0441\u0447\u0451\u0442",
+    "\u043D\u043E\u043C\u0435\u0440",
+    "\u0437\u0430\u043A\u0430\u0437",
+    "\u0434\u0430\u0442\u0430",
+    "\u0430\u0434\u0440\u0435\u0441",
+    "\u043F\u043E\u0447\u0442\u0430",
+    "\u0442\u0435\u043C\u0430",
+    "\u0430\u0432\u0442\u043E\u0440",
+    "\u0432\u0435\u0440\u0441\u0438\u044F",
+    "\u0444\u0430\u0439\u043B",
+    "\u0441\u0441\u044B\u043B\u043A\u0430",
+    "\u0441\u0430\u0439\u0442",
+    "\u0441\u0435\u0440\u0432\u0435\u0440"
   ]);
-  var LANGUAGE_AGNOSTIC_CREDENTIAL_RE = /(?:^|(?<=[\r\n]))[ \t]*([\p{L}][\p{L}\p{M}\p{N}_-]{1,40})(?:[ \t]*[:=][ \t]*|[ \t]+)(["'`]?)([^\s"'`\r\n]{5,256})\2[ \t]*(?=$|[\r\n])/gmu;
+  // "<label> <value>" or "<label>: <value>" alone on a line, the label in any language. A value
+  // shaped like a typed password (letters and digits, three character classes, not words joined
+  // by separators) counts under any label; a PIN, a code or a weaker value only under a label that
+  // names a credential.
+  var LANGUAGE_AGNOSTIC_CREDENTIAL_RE = /(?:^|(?<=[\r\n]))[ \t]*([\p{L}\p{N}][\p{L}\p{M}\p{N}_-]{1,40}(?:[ \t]+[\p{L}\p{M}\p{N}_-]{1,40}){0,3})([ \t]*[:=：][ \t]*|[ \t]+)(["'`]?)([^\s"'`\r\n]{4,256})\3[ \t]*(?=$|[\r\n])/gmu;
+  // Labels that name a credential (normalized: lower case, no spaces, dots, dashes or
+  // underscores); an inflected form may add up to two letters (пароля, pins, кода).
+  var CREDENTIAL_LABEL_ROOTS = [
+    "password", "passwd", "passcode", "passphrase", "pass", "pwd", "pin", "pincode", "code", "otp", "key", "secret", "token", "wifi", "wlan", "2fa", "mfa", "cvv", "cvc",
+    "парол", "ключ", "код", "пин", "пинкод", "секрет", "токен", "вайфай", "гасло", "лозинк",
+    "passwort", "kennwort", "schlüssel", "schluessel", "geheimnis", "zugangscode", "motdepasse", "mdp", "clé", "cle",
+    "contraseña", "contrasena", "clave", "senha", "chave", "código", "codigo", "chiave", "codice", "parola", "wachtwoord", "sleutel",
+    "hasło", "haslo", "klucz", "kod", "heslo", "klíč", "klic", "kód", "lösenord", "losenord", "passord", "adgangskode", "kode",
+    "nøgle", "nyckel", "salasana", "avain", "koodi", "jelszó", "jelszo", "kulcs", "şifre", "sifre", "anahtar", "parolă", "cheie", "cod",
+    "κωδικός", "κωδικος", "סיסמה", "סיסמא", "קוד", "رمز", "مفتاح", "पासवर्ड",
+    "密码", "密碼", "口令", "密钥", "验证码", "パスワード", "暗証番号", "비밀번호", "암호",
+    "mậtkhẩu", "รหัสผ่าน", "รหัส", "katasandi", "sandi", "kunci"
+  ];
   function normalizeLabel(label) {
     return label.toLowerCase().replace(/[\s._-]+/g, "");
+  }
+  function isCredentialLabel(label) {
+    const l = normalizeLabel(label);
+    return CREDENTIAL_LABEL_ROOTS.some((r) => l === r || r.length >= 3 && l.startsWith(r) && l.length - r.length <= 2 && /^\p{L}+$/u.test(l.slice(r.length)));
   }
   function isNonSecretLabel(label) {
     return NON_SECRET_LABELS.has(normalizeLabel(label));
   }
-  function isLikelyStandaloneCredentialValue(value) {
-    if (isPlaceholder(value)) return false;
-    // A bare URL is a link, not a password: "see https://…", or "postgres://…" read as label
-    // "postgres" + value "//…". URLs carrying credentials or tokens are matched by
-    // connection_string, git_clone_cred, magic_link and the statistical URL-parameter scan.
-    if (/^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(value)) return false;
-    if (isUuidOrHash(value, "")) return false;
-    if (/^\d{5,12}$/.test(value)) {
-      return !/^(\d)\1+$/.test(value);
-    }
-    const ent = shannonEntropy(value);
-    const classes = characterClassCount(value);
-    if (value.length >= 8 && hasLetterAndDigit(value) && classes >= 2) return true;
-    if (value.length >= 12 && classes >= 2 && ent >= 3.2) return true;
-    if (value.length >= 16 && ent >= 3.5) return true;
-    return false;
+  // Under a credential label: a PIN or code of 4-12 digits, or any value with a digit or a symbol;
+  // a plain word only if it looks random (a word after "Код:" is usually a status, not a code).
+  function isCredentialValueForLabel(value) {
+    if (/^\d+$/.test(value)) return value.length <= 12 && !/^(\d)\1+$/.test(value);
+    if (/^\p{L}+$/u.test(value)) return shannonEntropy(value) >= 3.5;
+    return true;
+  }
+  // Under any label: shaped like a typed password.
+  function isStrongCredentialValue(value) {
+    if (value.length < 8 || value.length > 128) return false;
+    if (!hasLetterAndDigit(value) || characterClassCount(value) < 3) return false;
+    // Serials, MAC addresses and order codes are upper case and digits; typed passwords have a
+    // lower-case letter (scripts without case aside).
+    if (/\p{Lu}/u.test(value) && !/\p{Ll}/u.test(value)) return false;
+    if (isWordyIdentifier(value) || isUuidOrHash(value, "")) return false;
+    return shannonEntropy(value) >= 2.8;
   }
   function languageAgnosticCredentialConfidence(value) {
     if (/^\d+$/.test(value)) {
@@ -805,7 +989,8 @@ var SecNoteSecretDetector = (() => {
       if (!GENERIC_KEY_WORDS.has(keyLower)) continue;
       // start/end cover the value only, as in the RULES loop: replacing it keeps "key=".
       const start = m.index + m[0].lastIndexOf(value);
-      hits.push({ fullMatch: m[0].trimStart(), key, value, start, end: start + value.length });
+      const trimmed = trimValueEnd(text, start, value);
+      hits.push({ fullMatch: m[0].trimStart(), key, value: trimmed, start, end: start + trimmed.length });
     }
     return hits;
   }
@@ -815,11 +1000,15 @@ var SecNoteSecretDetector = (() => {
     let m;
     while ((m = LANGUAGE_AGNOSTIC_CREDENTIAL_RE.exec(text)) !== null) {
       const label = m[1];
-      const value = m[3];
-      if (!label || !value) continue;
-      if (isNonSecretLabel(label)) continue;
-      if (!isLikelyStandaloneCredentialValue(value)) continue;
-      const start = m.index + m[0].lastIndexOf(value);
+      const start = m.index + m[0].lastIndexOf(m[4]);
+      const value = m[4] && trimValueEnd(text, start, m[4]);
+      if (!label || !value || !/\p{L}/u.test(label)) continue;
+      if (isPlaceholder(value) || isOrdinaryShape(value)) continue;
+      const words = label.split(/[ \t]+/);
+      if (words.length > 1) {
+        // Several words before the value: only with ":" or "=" and a word that names a credential.
+        if (!/[:=\uFF1A]/.test(m[2]) || !words.some(isCredentialLabel) || !isCredentialValueForLabel(value)) continue;
+      } else if (isCredentialLabel(label) ? !isCredentialValueForLabel(value) : isNonSecretLabel(label) || !isStrongCredentialValue(value)) continue;
       hits.push({
         fullMatch: m[0].trim(),
         label,
@@ -887,7 +1076,9 @@ var SecNoteSecretDetector = (() => {
     if (STAT_SKU_RE.test(token)) return true;
     return false;
   }
-  var CONTEXT_KW_RE = /password|passwd|pwd|secret|token|key|auth|credential|api[_-]?key|heslo|passwort|пароль|mot\s+de\s+passe|パスワード|كلمة\s+المرور/i;
+  // Credential words near a token, as whole words ("key" but not "keyboard" or "monkey", "auth"
+  // but not "author").
+  var CONTEXT_KW_RE = new RegExp(String.raw`${PASSWORD_WORD}|(?<![\p{L}\p{N}])(?:pass|secret|secrets|token|tokens|key|keys|auth|credentials?|api[_-]?key|pin|wifi|wi-fi|\u043A\u043B\u044E\u0447\p{L}{0,2}|\u0442\u043E\u043A\u0435\u043D\p{L}{0,2}|\u0441\u0435\u043A\u0440\u0435\u0442\p{L}{0,2})(?![\p{L}\p{N}])`, "iu");
   function hasContextKeyword(text, tStart, tEnd) {
     const lo = Math.max(0, tStart - 50);
     const hi = Math.min(text.length, tEnd + 50);
@@ -932,48 +1123,71 @@ var SecNoteSecretDetector = (() => {
     minEntropyWithContext: 3,
     scanUrlQueryParams: true
   };
+  // A label glued to a token ("DB_PASSWORD=…", "admin:…" of curl -u, "密码：…") is not part of the
+  // secret. The label has to read as a word; otherwise ("j=GMf*zz…") the "=" belongs to the token.
+  var GLUED_LABEL_RE = /^(\p{Ll}{3,40}|\p{Lu}[\p{Ll}]{2,39}|(?=[\p{Lu}\d_]{3})[\p{Lu}\d_]*\p{Lu}[\p{Lu}\d_]*|[\p{Lo}]{1,20})[=:：](?!\/\/)(.+)$/u;
+  function scoreStatToken(text, token, start, isUrlValue, o) {
+    if (token.length < 8) return null;
+    if (isPlaceholder(token) || isStatExcluded(token) || isOrdinaryShape(token) || isWordyIdentifier(token)) return null;
+    const end = start + token.length;
+    const ctxBoost = hasContextKeyword(text, start, end);
+    // A credential word nearby lets a shorter token without symbols through, if it mixes letters
+    // and digits; without one, a token needs all four classes.
+    const minLength = isUrlValue || !ctxBoost ? o.minLength : 8;
+    if (token.length < minLength) return null;
+    const hasNonAscii = /[^\x00-\x7f]/.test(token);
+    const classes = hasNonAscii ? characterClassCount(token) : countAsciiCharClasses(token);
+    const effectiveMinClasses = isUrlValue || ctxBoost ? o.minClasses : Math.max(o.minClasses, 4);
+    if (classes < effectiveMinClasses) return null;
+    if (ctxBoost && !isUrlValue && !hasLetterAndDigit(token)) return null;
+    // The entropy of a string over its own characters cannot exceed log2(length): 3.58 bits for
+    // 12 characters. A fixed 3.5-bit bar rejected most random 12-character passwords, so short
+    // tokens are held to 85% of their maximum instead (75% next to a credential word).
+    const ent = shannonEntropy(token);
+    // The sensitivity setting (low 4.0 / medium 3.5 / high 3.0 bits) scales that share too.
+    const cap = o.minEntropy / 3.5 * Math.log2(token.length);
+    const threshold = ctxBoost ? Math.min(o.minEntropyWithContext, 0.75 * cap) : Math.min(o.minEntropy, 0.85 * cap);
+    if (ent < threshold) return null;
+    let confidence = 0.62;
+    if (ent >= 4) confidence += 0.12;
+    else if (ent >= 3.5) confidence += 0.06;
+    if (classes >= 4) confidence += 0.08;
+    if (ctxBoost) confidence += 0.05;
+    if (token.length >= 20) confidence += 0.04;
+    confidence = Math.min(0.85, confidence);
+    const id = isUrlValue ? "inline_credential" : "high_entropy_token";
+    const type = isUrlValue ? "Inline Credential" : "High-Entropy Token";
+    return {
+      id,
+      type,
+      severity: "high",
+      confidence,
+      fullMatch: token,
+      value: token,
+      maskedValue: maskSecret(token),
+      start,
+      end,
+      reason: `${type} (H=${ent.toFixed(2)} bits, ${classes} char classes)` + (ctxBoost ? " — credential keyword nearby" : "")
+    };
+  }
   function runStatisticalTier(text, opts = {}) {
     const o = { ...STAT_DEFAULTS, ...opts };
     if (!o.enabled) return [];
     const findings = [];
     const tokCandidates = tokenizeText(text);
     const qpCandidates = o.scanUrlQueryParams ? extractUrlQueryCandidates(text) : [];
-    const allCandidates = [...tokCandidates, ...qpCandidates];
-    for (const { token, start, isUrlValue } of allCandidates) {
-      if (!isUrlValue && /^https?:\/\//i.test(token)) continue;
-      if (token.length < o.minLength) continue;
-      const hasNonAscii = /[^\x00-\x7f]/.test(token);
-      const classes = hasNonAscii ? characterClassCount(token) : countAsciiCharClasses(token);
-      const effectiveMinClasses = isUrlValue ? o.minClasses : Math.max(o.minClasses, 4);
-      if (classes < effectiveMinClasses) continue;
-      if (isPlaceholder(token)) continue;
-      if (isStatExcluded(token)) continue;
-      const ent = shannonEntropy(token);
-      const end = start + token.length;
-      const ctxBoost = hasContextKeyword(text, start, end);
-      const threshold = ctxBoost ? o.minEntropyWithContext : o.minEntropy;
-      if (ent < threshold) continue;
-      let confidence = 0.62;
-      if (ent >= 4) confidence += 0.12;
-      else if (ent >= 3.5) confidence += 0.06;
-      if (classes >= 4) confidence += 0.08;
-      if (ctxBoost) confidence += 0.05;
-      if (token.length >= 20) confidence += 0.04;
-      confidence = Math.min(0.85, confidence);
-      const id = isUrlValue ? "inline_credential" : "high_entropy_token";
-      const type = isUrlValue ? "Inline Credential" : "High-Entropy Token";
-      findings.push({
-        id,
-        type,
-        severity: "high",
-        confidence,
-        fullMatch: token,
-        value: token,
-        maskedValue: maskSecret(token),
-        start,
-        end,
-        reason: `${type} (H=${ent.toFixed(2)} bits, ${classes} char classes)` + (ctxBoost ? " \u2014 credential keyword nearby" : "")
-      });
+    for (const { token, start, isUrlValue } of [...tokCandidates, ...qpCandidates]) {
+      if (isUrlValue) {
+        const f = scoreStatToken(text, token, start, true, o);
+        if (f) findings.push(f);
+        continue;
+      }
+      if (/^(?:https?:)?\/\//i.test(token)) continue;
+      const whole = trimValueEnd(text, start, token);
+      const glued = GLUED_LABEL_RE.exec(whole);
+      const rest = glued && glued[2];
+      const f = rest && scoreStatToken(text, rest, start + whole.length - rest.length, false, o) || scoreStatToken(text, whole, start, false, o);
+      if (f) findings.push(f);
     }
     return findings;
   }
@@ -986,11 +1200,13 @@ var SecNoteSecretDetector = (() => {
       rule.regex.lastIndex = 0;
       let m;
       while ((m = rule.regex.exec(text)) !== null) {
-        const value = m[rule.valueGroup] ?? m[0];
-        const offsetInMatch = m[0].lastIndexOf(value);
+        const captured = m[rule.valueGroup] ?? m[0];
+        const offsetInMatch = m[0].lastIndexOf(captured);
         const start = m.index + (offsetInMatch >= 0 ? offsetInMatch : 0);
+        const value = rule.id === "private_key" ? captured : trimValueEnd(text, start, captured);
         const end = start + value.length;
         const fullMatch = value;
+        if (rule.keyword && isLinkOrAddress(value)) continue;
         if (rule.minEntropy !== void 0 && shannonEntropy(value) < rule.minEntropy) continue;
         const allowWeakCliPassword = rule.id === "cli_password_flag" && /^password$/i.test(value);
         if (isPlaceholder(value) && !allowWeakCliPassword) continue;
@@ -1014,7 +1230,7 @@ var SecNoteSecretDetector = (() => {
     }
     for (const hit of runGenericKV(text)) {
       const { fullMatch, key, value, start, end } = hit;
-      if (isPlaceholder(value)) continue;
+      if (isPlaceholder(value) || isLinkOrAddress(value)) continue;
       if (isUuidOrHash(value, key)) continue;
       const ent = shannonEntropy(value);
       const keyLower = key.toLowerCase();
