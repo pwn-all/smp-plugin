@@ -37,15 +37,26 @@ const SERVICES = [
     },
   },
   {
+    // Attributes and layout as on discord.com: the composer is a Slate textbox with a mention
+    // popup (aria-haspopup=listbox), the buttons next to it open dialogs, the server search is a
+    // second Slate editor with role=combobox, and a hidden <textarea> measures text width.
     name: 'Discord (Slate + React composer, JSON fetch)',
     url: 'https://discord.com/channels/1000/2000',
-    body: `<main class="chat"><ol class="messages"><li id="chat-messages-2000-1">deploy notes <div class="channelTextArea" id="edit"></div></li></ol>
-      <form class="form"><div class="channelTextArea" id="composer"></div></form></main>`,
+    body: `<section class="title"><div class="search"><div id="search"></div></div></section>
+      <main class="chat"><ol class="messages"><li id="chat-messages-2000-1">deploy notes <div class="channelTextArea" id="edit"></div></li></ol>
+      <form class="form"><div class="channelTextArea"><div id="composer"></div>
+        <div class="buttons"><div class="button" aria-label="Send a gift" aria-haspopup="dialog" role="button" tabindex="0">gift</div>
+          <div class="button" aria-label="Open GIF picker" aria-haspopup="dialog" role="button" tabindex="0">GIF</div></div></div></form></main>
+      <textarea style="visibility:hidden;overflow:hidden;position:absolute;z-index:-1000;top:0;right:0"></textarea>`,
     // The edit box of a sent message is a second Slate editor; Enter saves it with a PATCH.
-    script: `const ed = SMPEditors.slate(document.getElementById('composer'), {
-        onEnter: () => __send(ed.getText()), attrs: { 'aria-label': 'Message #auth' } });
+    script: `const ed = SMPEditors.slate(document.getElementById('composer'), { onEnter: () => __send(ed.getText()),
+        attrs: { 'aria-label': 'Message #auth', 'aria-haspopup': 'listbox', 'aria-autocomplete': 'list', 'data-can-focus': 'true' } });
       const edit = SMPEditors.slate(document.getElementById('edit'), { onEnter: () => fetch('/api/v9/channels/2000/messages/1', {
         method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ content: edit.getText() }) }) });
+      const search = SMPEditors.slate(document.getElementById('search'), {
+        onEnter: () => fetch('/api/v9/guilds/1000/messages/search?content=' + encodeURIComponent(search.getText())),
+        attrs: { role: 'combobox', 'aria-label': 'Search Server', 'aria-autocomplete': 'list', 'aria-expanded': 'false' } });
+      document.querySelectorAll('.buttons [role=button]').forEach(b => { b.onclick = () => { window.__opened = b.getAttribute('aria-label'); }; });
       await new Promise(r => setTimeout(r, 100));`,
     editor: '#composer [data-slate-editor]',
     send: 'enter',
@@ -71,20 +82,25 @@ const SERVICES = [
     transport: viaWorker,
   },
   {
-    name: 'Telegram Web A (#editable-message-text, MTProto worker)',
+    // Telegram Web A composes with ProseMirror (Tiptap). Its main Send button acts on click
+    // (noFastClick); the attachment dialog's Send is a Button without it, which acts on mousedown.
+    name: 'Telegram Web A (ProseMirror composer, MTProto worker)',
     url: 'https://web.telegram.org/a/#777',
-    body: `<div class="message-input-wrapper"><div id="editable-message-text" class="form-control allow-selection" contenteditable="true"
-        role="textbox" dir="auto" tabindex="0" aria-label="Message"></div></div>
-      <button class="Button send default secondary round" aria-label="Send Message" title="Send Message">Send</button>
-      <div class="Modal AttachmentModal open" role="dialog"><div class="modal-content">
-        <div id="editable-message-text-modal" class="form-control allow-selection" contenteditable="true" role="textbox" dir="auto" aria-label="Add a caption..."></div>
-        <button class="Button smaller primary inline"><i class="icon icon-new-send"></i>Send</button></div></div>`,
+    body: `<div id="LeftColumn"><input id="telegram-search-input" class="form-control" type="text" dir="auto" placeholder="Search" autocomplete="off"></div>
+      <div class="Composer"><div class="message-input-wrapper"><div id="pm"></div></div>
+        <button type="button" class="Button send main-button default secondary round click-allowed" title="Send Message" aria-label="Send Message"><i class="icon icon-send"></i></button></div>
+      <div class="Modal AttachmentModal open" role="dialog"><div class="modal-content"><div id="pm-modal"></div>
+        <button type="button" class="Button smaller primary inline"><i class="icon icon-new-send"></i>Send</button></div></div>`,
     script: `window.__worker = new Worker('/__worker.js');
-      const el = document.getElementById('editable-message-text');
-      el.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); __send(el.innerText); } });
-      document.querySelector('button.send').onclick = () => __send(el.innerText);
-      const caption = document.getElementById('editable-message-text-modal');
-      document.querySelector('.AttachmentModal button').onclick = () => __send(caption.innerText);`,
+      const attrs = { class: 'form-control allow-selection', role: 'textbox', dir: 'auto', translate: 'no' };
+      const ed = SMPEditors.prosemirror(document.getElementById('pm'), { onEnter: () => __send(ed.getText()),
+        attrs: { ...attrs, id: 'editable-message-text', 'aria-label': 'Message' } });
+      document.querySelector('.main-button').onclick = () => __send(ed.getText());
+      const caption = SMPEditors.prosemirror(document.getElementById('pm-modal'), { onEnter: () => __send(caption.getText()),
+        attrs: { ...attrs, id: 'editable-message-text-modal', 'aria-label': 'Add a caption...' } });
+      document.querySelector('.AttachmentModal button').addEventListener('mousedown', e => { if (e.button === 0) __send(caption.getText()); });
+      document.getElementById('telegram-search-input').addEventListener('keydown', e => { if (e.key === 'Enter')
+        window.__worker.postMessage({ type: 'invoke', method: 'messages.searchGlobal', params: { q: e.target.value } }); });`,
     editor: '#editable-message-text',
     send: 'enter',
     transport: viaWorker,
@@ -179,18 +195,40 @@ const SERVICES = [
     transport: fetchJson('/api/rooms/1/messages'),
   },
   {
-    name: 'Custom: Gmail-style contenteditable, Send button, form-encoded fetch',
-    url: 'https://mail.webmail.test/mail/u/0/#inbox?compose=new',
-    custom: { pattern: '*://mail.webmail.test/**', inputType: 'div', inputSelector: '[aria-label="Message Body"]' },
-    body: `<div role="dialog" aria-label="New Message"><input role="combobox" aria-label="To recipients" autocomplete="off">
-      <input name="subjectbox" placeholder="Subject" aria-label="Subject">
-      <div contenteditable="true" role="textbox" aria-label="Message Body" g_editable="true" style="min-height:80px"></div>
-      <div role="button" tabindex="0" aria-label="Send ‪(Ctrl-Enter)‬" data-tooltip="Send ‪(Ctrl-Enter)‬">Send</div></div>`,
-    script: `const el = document.querySelector('[aria-label="Message Body"]');
-      document.querySelector('[role=button]').onclick = () => __send(el.innerHTML);`,
-    editor: '[aria-label="Message Body"]',
+    // mail.google.com compose window as Gmail renders it (no user data): To and Subject in one
+    // <form>, the body in a table after it next to a hidden plain-text <textarea>, and goog.ui
+    // buttons that act on mouseup after a mousedown on them, never on click. Gmail is not a
+    // built-in platform; users add it as a custom site.
+    name: 'Custom: Gmail compose, Send acts on mouseup',
+    url: 'https://mail.google.com/mail/u/0/#inbox?compose=new',
+    custom: { pattern: '*://mail.google.com/**', inputType: 'div', inputSelector: '' },
+    body: `<form role="search"><input name="q" placeholder="Search mail" aria-label="Search mail" aria-haspopup="true" autocomplete="off"></form>
+      <div class="nH Hd" role="dialog"><div role="region" aria-label="New Message">
+        <form class="bAs" method="POST" enctype="multipart/form-data">
+          <input class="agP aFw" aria-label="To recipients" aria-autocomplete="list" aria-haspopup="listbox" type="text" role="combobox" autocomplete="off">
+          <input name="subjectbox" class="aoT" autocomplete="off" placeholder="Subject" aria-label="Subject">
+          <input type="hidden" name="composeid" value="1"><input type="hidden" name="subject" value=""></form>
+        <table class="iN"><tbody><tr><td>
+          <div class="Ar As" style="display:none"><textarea class="Ak aiL" aria-label="Message Body" form="nosend"></textarea></div>
+          <div class="Ar Au"><div class="Am aiL Al editable" aria-label="Message Body" g_editable="true" role="textbox" aria-multiline="true"
+            contenteditable="true" tabindex="1" style="min-height:80px"><br></div></div></td></tr></tbody></table>
+        <table class="IZ"><tbody><tr class="btC"><td class="gU Up"><div class="dC">
+          <div class="T-I J-J5-Ji aoO v7 T-I-atl L3" role="button" tabindex="1" data-tooltip="Send ‪(⌘Enter)‬" aria-label="Send ‪(⌘Enter)‬">Send</div>
+          <div class="T-I J-J5-Ji hG T-I-atl L3" role="button" tabindex="1" aria-label="More send options" data-tooltip="More send options"
+            aria-expanded="false" aria-haspopup="true">▾</div></div></td></tr></tbody></table></div></div>`,
+    script: `const body = document.querySelector('.Am.editable');
+      const send = () => __send(body.innerHTML);
+      const gButton = (el, action) => { let down = false;
+        el.addEventListener('mousedown', e => { if (e.button === 0) down = true; });
+        el.addEventListener('mouseup', e => { if (down && e.button === 0) action(); down = false; }); };
+      gButton(document.querySelector('.aoO'), send);
+      gButton(document.querySelector('.hG'), () => { window.__opened = 'More send options'; });
+      document.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } });
+      document.querySelector('[name=q]').addEventListener('keydown', e => { if (e.key === 'Enter')
+        fetch('/sync/u/0/i/bv', { method: 'POST', body: JSON.stringify({ q: e.target.value }) }); });`,
+    editor: '.Am.editable',
     fields: [['[aria-label="To recipients"]', 'ops@corp.example'], ['[name=subjectbox]', 'staging access']],
-    send: '[role=button][data-tooltip^=Send]',
+    send: '.aoO',
     transport: text => fetch('/mail/u/0/sendmail', { method: 'POST', body: new URLSearchParams({
       to: document.querySelector('[aria-label="To recipients"]').value, subject: document.querySelector('[name=subjectbox]').value, body: text }) }),
   },
@@ -246,22 +284,30 @@ SERVICES.push(
   { ...page('Discord'), name: 'Discord: editing a sent message (second Slate editor, PATCH)', editor: '#edit [data-slate-editor]' },
   { ...page('Telegram Web K'), name: 'Telegram Web K: photo caption popup, Send button labelled by text',
     editor: '.popup-new-media .input-field-input', send: '.popup-new-media .btn-primary' },
-  { ...page('Telegram Web A'), name: 'Telegram Web A: attachment caption modal, Send button labelled by text',
+  { ...page('Telegram Web A'), name: 'Telegram Web A: Send button (click)', send: '.main-button' },
+  { ...page('Telegram Web A'), name: 'Telegram Web A: attachment caption modal, Send acts on mousedown',
     editor: '#editable-message-text-modal', send: '.AttachmentModal button' },
+  // custom: the site rule comes from the page above.
+  { ...page('Custom: Gmail'), custom: undefined, name: 'Custom: Gmail compose, Ctrl+Enter from the Subject line', send: 'ctrl+enter' },
 );
 
 // Sign-in and settings forms on protected sites. Their fields are for credentials, so what is typed
 // there must reach the app unchanged and never open the dialog.
 const FORM_PAGES = [
   {
-    name: 'Discord sign-in',
-    url: 'https://discord.com/login',
-    body: `<form id="login"><input class="inputDefault" name="email" type="text" aria-label="Email or Phone Number" autocomplete="off">
-      <input class="inputDefault" name="password" type="password" aria-label="Password" autocomplete="off">
-      <button type="submit">Log In</button></form>`,
-    script: `document.getElementById('login').onsubmit = e => { e.preventDefault();
-      __send(JSON.stringify({ login: e.target.email.value, password: e.target.password.value })); };`,
-    transport: text => fetch('/api/v9/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: text }),
+    // Discord changes the password and e-mail in modals over the app (/channels/@me), where the
+    // extension is active.
+    name: 'Discord account settings',
+    url: 'https://discord.com/channels/@me',
+    body: `<div role="dialog" aria-label="Update your password"><form id="account">
+      <input class="inputDefault" name="email" type="text" aria-label="Email" autocomplete="off">
+      <input class="inputDefault" name="password" type="password" aria-label="Current Password">
+      <input class="inputDefault" name="new_password" type="password" aria-label="New Password">
+      <input class="inputDefault" name="code" type="text" inputmode="numeric" maxlength="10" aria-label="Enter Discord Auth/Backup Code">
+      <button type="submit">Done</button></form></div>`,
+    script: `document.getElementById('account').onsubmit = e => { e.preventDefault(); const f = e.target;
+      __send(JSON.stringify({ email: f.email.value, password: f.password.value, new_password: f.new_password.value, code: f.code.value })); };`,
+    transport: text => fetch('/api/v9/users/@me', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: text }),
   },
   {
     // tweb markup: the phone field is a contenteditable with inputmode=decimal; the 2FA password

@@ -266,7 +266,7 @@ const EDITOR_QUERY =
 
 // Matches attribute values that identify personal-info / account fields.
 // These are never message bodies and must never be scanned for secrets.
-const PERSONAL_INFO_RE = /\b(?:user[-_]?name|login|e[-_]?mail|phone|mobile|tel(?:ephone)?|f(?:irst)?[-_]?name|l(?:ast)?[-_]?name|full[-_]?name|address|street|city|state|zip|postal|country|birthday|birthdate|dob|surname|nickname|handle|account|auth(?:entication)?|otp|totp|passcode|pin)\b/i;
+const PERSONAL_INFO_RE = /\b(?:user[-_]?name|login|e[-_]?mail|phone|mobile|tel(?:ephone)?|f(?:irst)?[-_]?name|l(?:ast)?[-_]?name|full[-_]?name|address|street|city|state|zip|postal|country|birthday|birthdate|dob|surname|nickname|handle|account|auth(?:entication)?|otp|totp|passcode|pin|search)\b/i;
 
 // Single-line fields made to receive a credential: pasting an API key into "API key" is the point.
 const CREDENTIAL_FIELD_RE = /\b(?:pass(?:word|wd|phrase)?|secret|token|(?:api|access|private|license)[- ]?key)\b/i;
@@ -287,6 +287,8 @@ function isPersonalInfoField(el) {
   // Their aria-label / placeholder carry channel and contact names ("Message #auth",
   // "Message #login-issues"), so only developer-set attributes are checked.
   if (tag === 'TEXTAREA' || el.isContentEditable || role === 'textbox') {
+    // Search boxes built on rich editors (Discord's server search is a Slate combobox).
+    if (role === 'combobox' || role === 'searchbox') return true;
     const hay = [el.name, el.id, el.getAttribute('autocomplete'),
                   el.getAttribute('data-testid')].filter(Boolean).join(' ');
     return PERSONAL_INFO_RE.test(hay);
@@ -495,7 +497,7 @@ function isSendButton(el) {
   // Buttons that open a dialog or menu are UI controls, not message-send triggers.
   // e.g. Discord's "Send a gift" button has aria-haspopup="dialog".
   const popup = (target.getAttribute('aria-haspopup') || '').toLowerCase();
-  if (popup === 'dialog' || popup === 'menu' || popup === 'tree' || popup === 'grid') return false;
+  if (popup === 'dialog' || popup === 'menu' || popup === 'true' || popup === 'tree' || popup === 'grid') return false;
   if (SEND_BTN_SELECTORS.some(s => { try { return target.matches(s); } catch { return false; } })) return true;
   // Telegram's media caption dialogs label their Send button only with its text.
   const text = target.matches('button,[role="button"]') ? (target.textContent || '').trim().slice(0, 40) : '';
@@ -637,6 +639,25 @@ loadSettings();
 
 // ─── Re-trigger send after text replacement ───────────────────────────────────
 
+// Apps act at different points of a press: Gmail's buttons on mouseup after mousedown, Telegram
+// Web A's attachment Send on mousedown, most others on click. A replay goes through all of them.
+let replayingPress = false;
+
+function pressButton(btn) {
+  const init = { bubbles: true, cancelable: true, composed: true, view: window, button: 0 };
+  const pointer = { ...init, pointerType: 'mouse', isPrimary: true };
+  replayingPress = true;
+  try {
+    btn.dispatchEvent(new PointerEvent('pointerdown', { ...pointer, buttons: 1 }));
+    btn.dispatchEvent(new MouseEvent('mousedown', { ...init, buttons: 1 }));
+    btn.dispatchEvent(new PointerEvent('pointerup', pointer));
+    btn.dispatchEvent(new MouseEvent('mouseup', init));
+    btn.click();
+  } finally {
+    replayingPress = false;
+  }
+}
+
 function retriggerSend() {
   scanInProgress = false;
   hideButtonProgress();
@@ -676,9 +697,7 @@ function retriggerSend() {
       HTMLFormElement.prototype.submit.call(form);
     }
   } else if (button) {
-    skipNext = true;
-    button.click();
-    queueMicrotask(() => { if (skipNext) skipNext = false; });
+    pressButton(button);
   } else if (editor && keyEvent) {
     if (window !== window.top) {
       // Inside an iframe — ask the parent frame to re-trigger (it owns the send button)
@@ -692,10 +711,10 @@ function retriggerSend() {
       // that merely contains the word "Send" (e.g. Discord's "Send a gift" button).
       const btn = findSendButtonNear(editor) ||
         [...document.querySelectorAll(SEND_BTN_SELECTORS.join(','))].find(isSendButton) || null;
-      skipNext = true;
       if (btn) {
-        btn.click();
+        pressButton(btn);
       } else {
+        skipNext = true;
         editor.dispatchEvent(new KeyboardEvent('keydown', {
           key:      keyEvent.key,
           ctrlKey:  keyEvent.ctrlKey,
@@ -770,11 +789,7 @@ window.addEventListener('message', async e => {
     hideButtonProgress();
     scanInProgress = false;
     pendingSend = null;
-    if (e.data.clean || e.data.replaced) {
-      skipNext = true;
-      button.click();
-      queueMicrotask(() => { if (skipNext) skipNext = false; });
-    }
+    if (e.data.clean || e.data.replaced) pressButton(button);
     // If the child frame could not inspect/secure the composer, fail closed.
     if (!e.data.handled) {
       showManualSendHint(null, 'Could not inspect iframe composer. Message not sent.');
@@ -787,11 +802,7 @@ window.addEventListener('message', async e => {
     if (![...document.querySelectorAll('iframe')].some(f => f.contentWindow === e.source)) return;
     if (!isActiveSite()) return;
     const btn = [...document.querySelectorAll(SEND_BTN_SELECTORS.join(','))].find(isSendButton) || null;
-    if (btn) {
-      skipNext = true;
-      btn.click();
-      queueMicrotask(() => { if (skipNext) skipNext = false; });
-    }
+    if (btn) pressButton(btn);
   }
 });
 
@@ -1717,10 +1728,18 @@ document.addEventListener('input', e => {
   updateDiscordEditorSensitivity(editor);
 }, true);
 
-window.addEventListener('click', e => {
-  if (isEventFromExtensionUi(e)) return;
-  if (skipNext) { skipNext = false; return; }
-  if (scanInProgress) { e.stopImmediatePropagation(); e.preventDefault(); return; }
+// Gmail sends on mouseup, Telegram Web A's attachment dialog on mousedown and React Aria buttons on
+// pointerup, all before the click. So every event of a press on a send button whose composer holds
+// a secret is held back, and the dialog opens on its click, where the replay picks up.
+function handleSendButtonPress(e) {
+  if (replayingPress || isEventFromExtensionUi(e)) return;
+  const isClick = e.type === 'click';
+  if (!isClick && e.button !== 0) return;
+  if (isClick && skipNext) { skipNext = false; return; }
+  if (scanInProgress) {
+    if (isClick || isSendButton(e.target)) { e.stopImmediatePropagation(); e.preventDefault(); }
+    return;
+  }
   if (!getActivePlatformRule()) return;
   if (!isSendButton(e.target)) return;
 
@@ -1731,15 +1750,14 @@ window.addEventListener('click', e => {
     // After "Secure & Send" on Discord (manual re-send path), allowNextUserSend is set.
     // The click is the user's re-send — let it through without re-scanning.
     if (allowNextUserSend?.editor === editor && Date.now() < allowNextUserSend.expiresAt) {
-      allowNextUserSend = null;
-      hideManualSendHint();
+      if (isClick) { allowNextUserSend = null; hideManualSendHint(); }
       return;
     }
     const secrets = getEditorSecrets(editor);
     if (secrets.length === 0) return;
     e.stopImmediatePropagation();
     e.preventDefault();
-    triggerScan(editor, button, null, null, null, secrets);
+    if (isClick) triggerScan(editor, button, null, null, null, secrets);
     return;
   }
 
@@ -1751,6 +1769,7 @@ window.addEventListener('click', e => {
 
   e.stopImmediatePropagation();
   e.preventDefault();
+  if (!isClick) return; // the click asks the frames; a clean or secured reply presses the button again
   scanInProgress = true;
   showButtonProgress(button);
   pendingSend = { editor: null, button, keyEvent: null, form: null };
@@ -1780,7 +1799,11 @@ window.addEventListener('click', e => {
     try { w.postMessage(msg, window.location.origin); }
     catch {}
   });
-}, true);
+}
+
+for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+  window.addEventListener(type, handleSendButtonPress, true);
+}
 
 window.addEventListener('submit', e => {
   if (skipNext) { skipNext = false; return; }

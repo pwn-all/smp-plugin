@@ -63,7 +63,7 @@ async function routeOrigin(origin, services) {
         body: "onmessage = e => fetch('/api/worker', { method: 'POST', body: JSON.stringify(e.data) });" });
     }
     if (path.startsWith('/api/') || req.method() === 'POST') {
-      sent.push({ host, path, body: req.postDataBuffer()?.toString('utf8') ?? '' });
+      sent.push({ host, path: path + new URL(req.url()).search, body: req.postDataBuffer()?.toString('utf8') ?? '' });
       return route.fulfill({ contentType: 'application/json', body: '{"ok":true}' });
     }
     const prefix = s => new URL(s.url).pathname;
@@ -224,6 +224,8 @@ for (const svc of SERVICES.filter(only)) {
       assert.equal(payloads.length, 1, `${svc.name}: expected one send, got ${payloads.length}:\n${raw}`);
       const all = raw.includes('%3A%2F%2F') ? decodeURIComponent(raw.replace(/\+/g, ' ')) : raw; // form-encoded bodies
       assert.match(all, /\{SC:0001\}/, `${svc.name}: placeholder missing:\n${all}`);
+      // A replacement that only adds to the editor's model sends the message twice ("text{SC:0001}text{SC:0001}").
+      assert.equal(all.split(LINES[0]).length - 1, 1, `${svc.name}: message text duplicated:\n${all}`);
       for (const [, value] of svc.fields || []) assert.ok(all.includes(value), `${svc.name}: ${value} was not sent as typed:\n${all}`);
       const link = all.match(LINK_RE);
       assert.ok(link, `${svc.name}: SecNote link missing:\n${all}`);
@@ -251,17 +253,20 @@ const form = name => FORM_PAGES.find(p => p.name.startsWith(name));
 const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKey: 'sk-pr\x6Fj-Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z',
   webhook: 'whs\x65c_8fJ2kLmN4pQrS6tUvWxYz0aBcDeFgHi', code: '482913' };
 
-(only({ name: 'sign-in' }) ? test : test.skip)('sign-in forms: e-mail, phone and password (also after "show password") go to the app as typed', async () => {
-  const discord = form('Discord sign-in');
+(only({ name: 'sign-in' }) ? test : test.skip)('sign-in and account forms: e-mail, phone, passwords (also after "show password") and codes go to the app as typed', async () => {
+  const discord = form('Discord account settings');
   let { page } = await openService(discord);
   try {
     await typeInto(page, 'input[name=email]', CREDENTIALS.email);
     await typeInto(page, 'input[name=password]', SECRETS.password);
+    await typeInto(page, 'input[name=new_password]', SECRETS.dbPassword);
+    await typeInto(page, 'input[name=code]', CREDENTIALS.code);
     const before = sent.length;
     await page.keyboard.press('Enter');
-    const login = await waitForSent(before, 'discord.com', 5000);
+    const saved = await waitForSent(before, 'discord.com', 5000);
     await assertNoDialog(page, discord.name);
-    assert.deepEqual(JSON.parse(login[0]?.body ?? '{}'), { login: CREDENTIALS.email, password: SECRETS.password });
+    assert.deepEqual(JSON.parse(saved[0]?.body ?? '{}'),
+      { email: CREDENTIALS.email, password: SECRETS.password, new_password: SECRETS.dbPassword, code: CREDENTIALS.code });
   } finally {
     await page.close();
   }
@@ -323,6 +328,42 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
     assert.deepEqual(errors, []);
   } finally {
     await page.close();
+  }
+});
+
+// Search boxes send what is typed (looking up a leaked token is a search), and buttons next to the
+// composer that open a menu or dialog are not Send, even while the composer holds a secret.
+(only({ name: 'search' }) ? test : test.skip)('search boxes and menu buttons next to a composer never open the dialog', async () => {
+  const query = `password: ${SECRETS.password}`;
+  const cases = [
+    ['Discord (Slate', 'discord.com', async page => {
+      await typeInto(page, '#composer [data-slate-editor]', query);
+      await page.click('[aria-label="Send a gift"]');
+      assert.equal(await page.evaluate(() => window.__opened), 'Send a gift');
+      await typeInto(page, '#search [data-slate-editor]', query);
+    }],
+    ['Telegram Web A (ProseMirror', 'web.telegram.org', page => typeInto(page, '#telegram-search-input', query)],
+    ['Custom: Gmail compose, Send', 'mail.google.com', async page => {
+      await typeInto(page, '.Am.editable', query);
+      await page.click('[aria-label="More send options"]');
+      assert.equal(await page.evaluate(() => window.__opened), 'More send options');
+      await typeInto(page, '[name=q]', query);
+    }],
+  ];
+  for (const [name, host, act] of cases) {
+    const { page } = await openService(SERVICES.find(s => s.name.startsWith(name)));
+    try {
+      await act(page);
+      await assertNoDialog(page, name);
+      const before = sent.length;
+      await page.keyboard.press('Enter');
+      const searched = await waitForSent(before, host, 5000);
+      await assertNoDialog(page, name);
+      assert.equal(searched.length, 1, `${name}: the search was not sent`);
+      assert.ok(decodeURIComponent(searched[0].path + searched[0].body).includes(query), `${name}: ${JSON.stringify(searched[0])}`);
+    } finally {
+      await page.close();
+    }
   }
 });
 
