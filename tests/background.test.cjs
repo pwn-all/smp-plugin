@@ -116,6 +116,28 @@ test('endpoint, custom-site and settings normalisation', () => {
     `https://n.example/?p=${'A'.repeat(22)}#${'K'.repeat(43)}`);
 });
 
+test('concurrent custom-site refreshes do not register duplicate script IDs', async () => {
+  // Options' Save triggers two refreshes at once: storage.onChanged and the refreshContentScripts message.
+  const bg = loadBackground({ stored: { customRules: [{ id: 'r', pattern: '*://chat.example.com/**', inputType: 'div' }] } });
+  const registered = new Map();
+  const later = (cb, fn) => setTimeout(() => {
+    try { fn(); } catch (err) { bg.chrome.runtime.lastError = { message: err.message }; }
+    cb(); delete bg.chrome.runtime.lastError;
+  }, 1);
+  bg.chrome.permissions = { contains: (_, cb) => cb(true) };
+  bg.chrome.scripting = {
+    getRegisteredContentScripts: (_, cb) => setTimeout(() => cb([...registered.values()]), 1),
+    unregisterContentScripts: ({ ids }, cb) => later(cb, () => ids.forEach(id => registered.delete(id))),
+    registerContentScripts: (scripts, cb) => later(cb, () => {
+      for (const s of scripts) if (registered.has(s.id)) throw new Error(`Duplicate script ID '${s.id}'`);
+      for (const s of scripts) registered.set(s.id, s);
+    }),
+  };
+  const results = await Promise.all([bg.send({ action: 'refreshContentScripts' }), bg.send({ action: 'refreshContentScripts' })]);
+  for (const r of results) assert.equal(r.success, true, r.error);
+  assert.deepEqual([...registered.keys()].sort(), ['secnote-custom-bridge', 'secnote-custom-interceptor']);
+});
+
 const live = serverBinary() ? test : test.skip;
 
 live('creates notes on a real SecNote server that the recipient can open', async t => {

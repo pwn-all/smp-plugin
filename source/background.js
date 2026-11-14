@@ -612,9 +612,18 @@ async function registerCustomContentScripts(customRules) {
   ]);
 }
 
-async function refreshCustomContentScripts() {
-  const settings = sanitizeSettings(await storageGet(DEFAULTS));
-  await registerCustomContentScripts(settings.customRules);
+// Saving settings fires storage.onChanged and the options page's refresh message together; two
+// overlapping unregister+register passes both see no scripts and the second fails with
+// "Duplicate script ID", so refreshes run one at a time.
+let customScriptsRefresh = Promise.resolve();
+
+function refreshCustomContentScripts() {
+  const run = customScriptsRefresh.then(async () => {
+    const settings = sanitizeSettings(await storageGet(DEFAULTS));
+    await registerCustomContentScripts(settings.customRules);
+  });
+  customScriptsRefresh = run.catch(() => {});
+  return run;
 }
 
 async function getTrustedPubkey(apiEndpoint) {
