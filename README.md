@@ -140,6 +140,11 @@ but they do receive the SecNote bearer URL until it is viewed or expires
 
 ## Installation
 
+### From a release
+
+1. Download `smp-extension-<version>.zip` from [Releases](https://github.com/pwn-all/smp-plugin/releases) and unzip it into a folder you keep (Chrome loads the extension from it).
+2. Open `chrome://extensions`, turn on **Developer mode** (top right), click **Load unpacked** and select that folder (the one with `manifest.json`).
+
 ### From source
 
 ```sh
@@ -154,6 +159,8 @@ chrome://extensions
 ```
 
 The SMP icon will appear in the toolbar.
+
+**Updating.** Replace the folder's contents with the new version and press the reload button on the extension's card, or remove the old version first. Then reload tabs that were open before (chats, mail): a tab keeps running the previous version's script until it is reloaded, and that script can no longer reach the extension (its dialog reports "Extension was reloaded — please refresh this page").
 
 ### Configuration
 
@@ -239,7 +246,7 @@ The extension has no build step; `source/` is loaded as is. The tests need Node.
 ```sh
 npm install
 npx playwright install chromium
-npm test           # detector corpus, protocol rules, Argon2id vector, live SecNote round trips
+npm test           # detector corpus, protocol rules, Argon2id vector, live SecNote round trips, security checks (tests/security.test.cjs)
 npm run test:e2e   # the extension in Chromium against a live SecNote server
 npm run test:live  # opt-in, needs the network: public editor demos, logged-out AI chats, chat widgets, a webmail demo, test forms
 docker compose -f tests/live/mail.compose.yml up -d  # optional: Roundcube + GreenMail on 127.0.0.1

@@ -548,6 +548,124 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
   }
 });
 
+// ── Security: attacks from the page (docs/security-review.md) ────────────────────────────────
+const guardShadow = page => page.evaluate(() => !!document.querySelector('#secnote-guard-host'));
+
+(only({ name: 'security' }) ? test : test.skip)('security: CWE-1021 / CAPEC-103 a page script cannot press Secure & Send for the user', async () => {
+  const svc = SERVICES.find(s => s.name.startsWith('Custom: Mattermost'));
+  const host = new URL(svc.url).host;
+  const { page } = await openService(svc);
+  try {
+    await typeMessage(page, svc, LINES);
+    const before = sent.length;
+    await triggerSend(page, svc);
+    await page.locator('#secureBtn').waitFor({ timeout: 5000 });
+    // The dialog's shadow root is open; a page script reaches its button and clicks it.
+    await page.evaluate(() => {
+      const btn = document.querySelector('#secnote-guard-host').shadowRoot.getElementById('secureBtn');
+      btn.click();
+      btn.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }));
+    });
+    await page.waitForTimeout(2500);
+    assert.ok(await guardShadow(page), 'the dialog closed on a scripted click');
+    const text = await page.locator(svc.editor).inputValue();
+    assert.ok(text.includes(SECRETS.password) && !text.includes('{SC:'), 'a scripted click secured the text');
+    assert.equal(sentSince(before, host).length, 0);
+    // The user's own click still works.
+    await page.locator('#secureBtn').click();
+    const payloads = await waitForSent(before, host);
+    assert.match(assertNoRawSecrets('scripted click', payloads), LINK_RE);
+  } finally {
+    await page.close();
+  }
+});
+
+(only({ name: 'security' }) ? test : test.skip)('security: CWE-346 a page posting a scan request to its frame gets nothing secured', async () => {
+  const svc = SERVICES.find(s => s.name.startsWith('Custom: composer inside a same-origin iframe'));
+  const { page } = await openService(svc);
+  try {
+    await typeMessage(page, svc, LINES.slice(0, 2));
+    // The cross-frame request of earlier versions, with settings chosen by the page.
+    await page.evaluate(() => {
+      const msg = { __secnote: 'scanEditor', autoReplace: true, ttl: 43200, enabledPatterns: null };
+      document.getElementById('editorFrame').contentWindow.postMessage(msg, location.origin);
+      window.postMessage(msg, location.origin);
+    });
+    await page.waitForTimeout(2500);
+    const body = await page.frameLocator(svc.editorFrame).locator(svc.editor).innerText();
+    assert.ok(body.includes(SECRETS.password) && !body.includes('{SC:'), `the frame secured on a page's request: ${body}`);
+    assert.equal(await guardShadow(page), false);
+  } finally {
+    await page.close();
+  }
+});
+
+(only({ name: 'security' }) ? test : test.skip)('security: CWE-79 / CAPEC-63 markup in a secret is shown as text in the dialog', async () => {
+  const svc = SERVICES.find(s => s.name.startsWith('Custom: Mattermost'));
+  const { page } = await openService(svc);
+  try {
+    await page.locator(svc.editor).click();
+    await page.keyboard.type('password: <img/src=x/onerror=window.__xss=1><b>x', { delay: 0 });
+    await triggerSend(page, svc);
+    await page.locator('#secureBtn').waitFor({ timeout: 5000 });
+    await page.waitForTimeout(300);
+    const injected = await page.evaluate(() => {
+      const root = document.querySelector('#secnote-guard-host').shadowRoot;
+      return { img: root.querySelectorAll('img:not(.app-icon)').length, b: root.querySelectorAll('.secret-value b').length,
+        text: root.querySelector('.secret-value').textContent, xss: window.__xss ?? null };
+    });
+    assert.deepEqual([injected.img, injected.b, injected.xss], [0, 0, null], JSON.stringify(injected));
+    assert.match(injected.text, /^<im/, 'the masked value keeps its characters as text');
+    await page.locator('#cancelBtn').click();
+  } finally {
+    await page.close();
+  }
+});
+
+(only({ name: 'security' }) ? test : test.skip)('security: a secret added after Secure & Send is checked again on the Send button', async () => {
+  const svc = SERVICES.find(s => s.name.startsWith('WhatsApp Web'));
+  const host = new URL(svc.url).host;
+  const { page } = await openService(svc);
+  try {
+    await typeMessage(page, svc, LINES.slice(0, 2));
+    await triggerSend(page, svc);
+    await page.locator('#secureBtn').click({ timeout: 5000 });
+    await page.waitForFunction(() => !document.querySelector('#secnote-guard-host'), null, { timeout: 30000 });
+    await page.waitForTimeout(300);
+    // Within the re-send window the user adds another password and clicks Send.
+    await page.locator(svc.editor).click();
+    await page.keyboard.press('End');
+    await page.keyboard.type(` db ${SECRETS.dbPassword}x`, { delay: 0 });
+    const before = sent.length;
+    await page.locator('[data-testid=compose-btn-send]').click();
+    await page.locator('#secureBtn').waitFor({ timeout: 5000 });
+    await page.waitForTimeout(300);
+    assert.ok(!sentSince(before, host).some(p => p.body.includes(SECRETS.dbPassword)), 'the new password left raw');
+    await page.locator('#cancelBtn').click();
+  } finally {
+    await page.close();
+  }
+});
+
+(only({ name: 'security' }) ? test : test.skip)('security: a Send button with no composer behind it works on a page with frames', async () => {
+  const svc = SERVICES.find(s => s.name.startsWith('Custom: Mattermost'));
+  const origin = new URL(svc.url).origin;
+  const page = await context.newPage();
+  try {
+    await page.route(`${origin}/feedback`, route => route.fulfill({ contentType: 'text/html', body: `<!doctype html><meta charset="utf-8">
+      <iframe src="about:blank" title="ad"></iframe><iframe srcdoc="<p>widget</p>" title="widget"></iframe>
+      <button aria-label="Send feedback" onclick="window.__clicked = (window.__clicked || 0) + 1">Send feedback</button>` }));
+    await page.goto(`${origin}/feedback`);
+    await page.waitForTimeout(500);
+    await page.click('[aria-label="Send feedback"]');
+    await page.waitForTimeout(500);
+    assert.equal(await page.evaluate(() => window.__clicked), 1, 'the click was held back');
+    assert.equal(await page.locator('#secnote-manual-send-hint-host').count(), 0);
+  } finally {
+    await page.close();
+  }
+});
+
 (only({ name: 'options' }) ? test : test.skip)('options page: test connection, trust the key, lifetime and pin, save', async () => {
   await sw.evaluate(() => chrome.storage.sync.set({ trustedApiKeys: {}, apiEndpoint: '' }));
   const page = await context.newPage();
@@ -629,7 +747,8 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
   const host = ADDED_HOST;
   const posted = [];
   const page = await context.newPage();
-  await page.route(`https://${host}/**`, route => {
+  // On a non-default port: the rule names only the host, the scripts run on all its ports.
+  await page.route(new RegExp(`^https://${host.replace(/\./g, '\\.')}(:\\d+)?/`), route => {
     if (route.request().method() === 'POST') { posted.push(route.request().postData()); return route.fulfill({ body: '{}' }); }
     return route.fulfill({ contentType: 'text/html', body: `<!doctype html><meta charset="utf-8"><textarea id="msg" aria-label="Message"></textarea>
       <script>msg.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.defaultPrevented) {
@@ -637,7 +756,7 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
   });
   const opt = await context.newPage();
   try {
-    await page.goto(`https://${host}/room/1`);
+    await page.goto(`https://${host}:8443/room/1`);
     await opt.goto(new URL('options.html', sw.url()).href);
     // The pills render once chrome.storage has answered.
     await opt.waitForFunction(n => document.querySelectorAll('#customPills [data-rule]').length === n, PAGES.filter(s => s.custom).length);
@@ -646,7 +765,7 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
     // chrome.permissions.request here; the host's access is already granted, so it goes on.
     await sw.evaluate(async ({ host, menuId }) => {
       const [tab] = await chrome.tabs.query({ url: `https://${host}/*` });
-      await addSiteFromContextMenu({ menuItemId: menuId, frameId: 0, editable: true, pageUrl: `https://${host}/room/1` }, tab);
+      await addSiteFromContextMenu({ menuItemId: menuId, frameId: 0, editable: true, pageUrl: `https://${host}:8443/room/1` }, tab);
     }, { host, menuId: 'smp-add-site' });
     const { customRules } = await sw.evaluate(() => chrome.storage.sync.get('customRules'));
     const rule = customRules.find(r => r.pattern === `*://${host}/**`);

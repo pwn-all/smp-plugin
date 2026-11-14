@@ -19,7 +19,8 @@ function loadBackground({ fetchImpl = fetch, stored = {} } = {}) {
     btoa, atob, Uint8Array, Uint32Array, DataView, Number, Math, Date, Promise, Error, JSON,
     fetch: (...args) => fetchImpl(...args),
     chrome: {
-      runtime: { onMessage: { addListener: fn => listeners.push(fn) }, onInstalled: { addListener() {} }, onStartup: { addListener() {} } },
+      runtime: { id: 'smp-test', getURL: path => `chrome-extension://smp-test/${path}`,
+        onMessage: { addListener: fn => listeners.push(fn) }, onInstalled: { addListener() {} }, onStartup: { addListener() {} } },
       storage: {
         sync: {
           get(defaults, cb) {
@@ -37,8 +38,9 @@ function loadBackground({ fetchImpl = fetch, stored = {} } = {}) {
   ctx.importScripts = file => vm.runInContext(readFileSync(join(ROOT, 'source', file), 'utf8'), ctx);
   vm.createContext(ctx);
   vm.runInContext(readFileSync(join(ROOT, 'source/background.js'), 'utf8'), ctx);
-  ctx.send = msg => new Promise(resolve => {
-    for (const fn of listeners) fn(msg, {}, resolve);
+  const OPTIONS_PAGE = { id: 'smp-test', url: 'chrome-extension://smp-test/options.html' };
+  ctx.send = (msg, sender = OPTIONS_PAGE) => new Promise(resolve => {
+    for (const fn of listeners) fn(msg, sender, resolve);
   });
   ctx.store = store;
   return ctx;
@@ -164,6 +166,33 @@ test('concurrent custom-site refreshes do not register duplicate script IDs', as
   assert.deepEqual([...registered.get('secnote-custom-bridge').matches].sort(), ['https://chat.example.com/*', 'https://chat2.example.com/*']);
 });
 
+test('CWE-346 / CWE-940: privileged actions are refused from content scripts and other extensions', async () => {
+  const bg = loadBackground({ stored: { trustedApiKeys: { 'https://notes.example.com': 'A'.repeat(43) } } });
+  // A content script runs inside pages the extension does not control (any /owa/ path, custom sites).
+  const page = { id: 'smp-test', url: 'https://evil.example/owa/inbox', tab: { id: 3 }, frameId: 0 };
+  const otherExtension = { id: 'another-extension', url: 'chrome-extension://another-extension/page.html' };
+  const attempts = [
+    { action: 'trustPubkey', endpoint: 'https://notes.example.com', pubkey: 'B'.repeat(43) },
+    { action: 'removeTrustedKey', endpoint: 'https://notes.example.com' },
+    { action: 'getTrustedKeys' },
+    { action: 'testEndpoint', endpoint: 'https://internal.example' },
+    { action: 'addCustomSite', host: 'evil.example' },
+    { action: 'refreshContentScripts' },
+  ];
+  for (const sender of [page, otherExtension]) {
+    for (const msg of attempts) {
+      const resp = await bg.send(msg, sender);
+      assert.equal(resp.success, false, `${msg.action} from ${sender.url}`);
+      assert.match(resp.error, /not allowed/);
+    }
+  }
+  assert.deepEqual(bg.store.trustedApiKeys, { 'https://notes.example.com': 'A'.repeat(43) }, 'the trusted key changed');
+  assert.equal(bg.store.customRules, undefined, 'a site was added');
+  // The settings page may.
+  const keys = await bg.send({ action: 'getTrustedKeys' });
+  assert.equal(keys.success, true);
+});
+
 const live = serverBinary() ? test : test.skip;
 
 live('creates notes on a real SecNote server that the recipient can open', async t => {
@@ -225,4 +254,33 @@ live('rejects responses that are not v2-signed for this exact request', async t 
   // A different trusted key (server restarted with a new SIGNING_KEY) is refused.
   const other = loadBackground({ stored: { ...stored, trustedApiKeys: { [server.endpoint]: 'B'.repeat(43) } } });
   assert.match((await other.send({ action: 'secureText', text: 'x' })).error, /signature invalid|Ed25519/);
+});
+
+live('CWE-311 / CWE-319: the text and the note key never leave the browser; each note gets a fresh key', async t => {
+  process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+  const server = await startSecNote({ POW_ARGON2_M_KIB: '256', POW_BITS_CREATE: '1', POW_BITS_CREATE_MAX: '1', POW_ROUNDS_CREATE: '1' });
+  t.after(() => server.stop());
+  const seen = [];
+  const bg = loadBackground({
+    stored: { apiEndpoint: server.endpoint, trustedApiKeys: { [server.endpoint]: server.pubkey } },
+    fetchImpl: async (url, opts = {}) => {
+      seen.push({ url: String(url), method: opts.method || 'GET', headers: JSON.stringify(opts.headers || {}), body: String(opts.body ?? '') });
+      return fetch(url, opts);
+    },
+  });
+  const canary = `SC:0001 [Password]: Canary-${Date.now()}-Пароль`;
+  const first = await bg.send({ action: 'secureText', text: canary });
+  const second = await bg.send({ action: 'secureText', text: canary });
+  assert.equal(first.success && second.success, true, first.error || second.error);
+  const keyOf = link => new URL(link).hash.slice(1);
+  const keys = [keyOf(first.url), keyOf(second.url)];
+  for (const key of keys) assert.match(key, /^[A-Za-z0-9_-]{43}$/, '256-bit key in the fragment');
+  assert.notEqual(keys[0], keys[1], 'two notes shared a key');
+  const sent = seen.map(r => `${r.url}\n${r.headers}\n${r.body}`).join('\n');
+  for (const secret of [canary, 'Canary-', ...keys]) assert.ok(!sent.includes(secret), `${secret.slice(0, 12)}… reached the server`);
+  for (const r of seen) assert.equal(new URL(r.url).origin, server.endpoint, `request to ${r.url}`);
+  const blobs = seen.filter(r => r.method === 'POST' && r.body.includes('"blob"')).map(r => JSON.parse(r.body).blob);
+  assert.equal(blobs.length, 2);
+  assert.notEqual(blobs[0], blobs[1], 'the same text encrypted to the same blob');
+  assert.equal(await server.viewNote(first.url), canary);
 });

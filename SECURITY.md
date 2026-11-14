@@ -17,6 +17,8 @@ You can expect an initial response within 48 hours and a fix or mitigation plan 
 
 ## Security Model
 
+The threat model, the controls and the tests that check them (mapped to MITRE ATT&CK, CWE and CAPEC) are in [docs/security-review.md](docs/security-review.md).
+
 SMP operates on a **detect-then-encrypt** model. Its security properties rest on two guarantees:
 
 1. **Detected raw secret strings are replaced before supported send actions continue.** The message body sent to the chat app should contain `{SC:...}` placeholders and a SecNote URL instead of the original password, token, or key text.
