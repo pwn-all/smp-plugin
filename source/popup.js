@@ -1,8 +1,8 @@
 'use strict';
 
 const TTL_LABELS = {
-  43200:   '12 hours',
-  86400:   '24 hours',
+  43200: '12h',
+  86400: '24h',
 };
 
 (async () => {
@@ -18,10 +18,10 @@ const TTL_LABELS = {
 
   if (!settings.apiEndpoint) {
     dot.classList.add('warn');
-    statusText.textContent = 'No API endpoint configured';
+    statusText.textContent = 'No server yet — open Settings';
   } else {
     dot.classList.remove('warn', 'err');
-    statusText.textContent = 'Active — monitoring messaging apps';
+    statusText.textContent = 'Protection is on';
   }
 
   let endpointHost = 'Not set';

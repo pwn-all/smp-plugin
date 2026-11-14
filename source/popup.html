@@ -3,105 +3,107 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SMP - Secure Messages Plugin</title>
+  <meta name="color-scheme" content="light dark">
+  <title>Secure Messages Plugin</title>
   <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
+    /* Same tokens as options.html */
+    :root {
+      color-scheme: light dark;
+      --bg:        light-dark(#f5f6fa, #0e1117);
+      --surface:   light-dark(#ffffff, #161a22);
+      --surface-2: light-dark(#f0f2f7, #1d222c);
+      --border:    light-dark(#e1e4ec, #2a303c);
+      --text:      light-dark(#151a26, #e9ecf3);
+      --muted:     light-dark(#566074, #9ba4b6);
+      --accent:    light-dark(#2d5bf0, #86a6ff);
+      --on-accent: light-dark(#ffffff, #0b1020);
+      --ok:        light-dark(#0f7a43, #62d398);
+      --warn:      light-dark(#9a5400, #f3b660);
+      --danger:    light-dark(#c0262d, #ff8b8b);
+      --ring: 0 0 0 3px color-mix(in oklab, var(--accent) 45%, transparent);
+    }
+    *, *::before, *::after { box-sizing: border-box; }
     body {
-      width: 280px;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      font-size: 13px;
-      background: #1e2235;
-      color: #e2e8f0;
+      width: 320px; margin: 0; padding: 16px; display: grid; gap: 12px;
+      background: var(--bg); color: var(--text);
+      font: 400 13px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      -webkit-font-smoothing: antialiased;
     }
+    h1, p, dl, dd { margin: 0; }
+    :focus-visible { outline: none; box-shadow: var(--ring); }
 
-    .header {
-      display: flex; align-items: center; gap: 10px;
-      padding: 14px 16px 10px;
-      border-bottom: 1px solid #2e3555;
-    }
-    .header-icon { font-size: 22px; }
-    .header-title { font-size: 15px; font-weight: 600; color: #f8fafc; }
-    .header-version { font-size: 11px; color: #64748b; margin-top: 1px; }
+    .head { display: flex; align-items: center; gap: 12px; }
+    .head img { width: 36px; height: 36px; border-radius: 9px; flex: none; }
+    .head h1 { font-size: 15px; font-weight: 650; letter-spacing: -.01em; }
+    .head p { color: var(--muted); font-size: 12px; }
 
-    .status-row {
-      display: flex; align-items: center; gap: 8px;
-      padding: 12px 16px;
-      border-bottom: 1px solid #2e3555;
-    }
-    .dot {
-      width: 8px; height: 8px; border-radius: 50%;
-      background: #22c55e; flex-shrink: 0;
-    }
-    .dot.warn { background: #f59e0b; }
-    .dot.err  { background: #ef4444; }
-    #statusText { flex: 1; color: #94a3b8; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; }
 
-    .info-grid {
-      padding: 12px 16px;
-      border-bottom: 1px solid #2e3555;
-      display: flex; flex-direction: column; gap: 7px;
-    }
-    .info-row { display: flex; justify-content: space-between; align-items: center; }
-    .info-label { color: #64748b; }
-    .info-value { color: #c4cbdf; font-size: 12px; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .status { display: flex; align-items: center; gap: 10px; padding: 10px 12px; font-weight: 550; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; background: var(--ok);
+      box-shadow: 0 0 0 3px color-mix(in oklab, var(--ok) 20%, transparent); }
+    .dot.warn { background: var(--warn); box-shadow: 0 0 0 3px color-mix(in oklab, var(--warn) 20%, transparent); }
+    .dot.err  { background: var(--danger); box-shadow: 0 0 0 3px color-mix(in oklab, var(--danger) 20%, transparent); }
 
-    .actions { display: flex; gap: 8px; padding: 12px 16px; }
+    .facts { padding: 4px 12px; }
+    .facts div { display: flex; justify-content: space-between; gap: 12px; padding: 7px 0; }
+    .facts div + div { border-top: 1px solid var(--border); }
+    .facts dt { color: var(--muted); }
+    .facts dd { font-weight: 550; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
     .btn {
-      flex: 1; border: none; border-radius: 8px;
-      padding: 8px 12px; font-size: 12px; font-weight: 500;
-      cursor: pointer; transition: opacity .15s;
+      min-height: 36px; padding: 0 12px; border-radius: 10px; border: 1px solid transparent; cursor: pointer;
+      display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+      font: 550 13px/1 system-ui, sans-serif; transition: background .15s; white-space: nowrap;
     }
-    .btn:hover { opacity: .85; }
-    .btn-secondary { background: #2e3555; color: #94a3b8; }
-    .btn-primary   { background: #4f7ef8; color: #fff; }
+    .btn svg { width: 16px; height: 16px; flex: none; }
+    .btn-primary { background: var(--accent); color: var(--on-accent); }
+    .btn-primary:hover { background: color-mix(in oklab, var(--accent) 88%, black); }
+    .btn-secondary { background: var(--surface); color: var(--text); border-color: var(--border); }
+    .btn-secondary:hover { background: var(--surface-2); }
 
-    .footer {
-      padding: 8px 16px;
-      text-align: center;
-      font-size: 11px;
-      color: #475569;
-    }
-    .footer a { color: #4f7ef8; text-decoration: none; }
-    .footer a:hover { text-decoration: underline; }
+    footer { text-align: center; font-size: 12px; }
+    footer a { color: var(--muted); text-underline-offset: 2px; }
+    footer a:hover { color: var(--accent); }
+
+    @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
   </style>
 </head>
 <body>
-  <div class="header">
-    <span class="header-icon">🔐</span>
+  <header class="head">
+    <img src="icons/icon48.png" alt="">
     <div>
-      <div class="header-title">SMP - Secure Messages Plugin</div>
-      <div class="header-version" id="versionText">v...</div>
+      <h1>Secure Messages Plugin</h1>
+      <p id="versionText">v…</p>
     </div>
-  </div>
+  </header>
 
-  <div class="status-row">
-    <div class="dot" id="dot"></div>
+  <div class="card status" role="status">
+    <span class="dot" id="dot"></span>
     <span id="statusText">Loading…</span>
   </div>
 
-  <div class="info-grid">
-    <div class="info-row">
-      <span class="info-label">API Endpoint</span>
-      <span class="info-value" id="infoEndpoint">—</span>
-    </div>
-    <div class="info-row">
-      <span class="info-label">Default TTL</span>
-      <span class="info-value" id="infoTtl">—</span>
-    </div>
-    <div class="info-row">
-      <span class="info-label">Patterns active</span>
-      <span class="info-value" id="infoPatterns">—</span>
-    </div>
-  </div>
+  <dl class="card facts">
+    <div><dt>Server</dt><dd id="infoEndpoint">—</dd></div>
+    <div><dt>Link lifetime</dt><dd id="infoTtl">—</dd></div>
+    <div><dt>Detection patterns</dt><dd id="infoPatterns">—</dd></div>
+  </dl>
 
   <div class="actions">
-    <button class="btn btn-secondary" id="optionsBtn">⚙ Settings</button>
-    <button class="btn btn-primary"   id="scanBtn">🔍 Scan tab</button>
+    <button type="button" class="btn btn-secondary" id="optionsBtn">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>
+      Settings
+    </button>
+    <button type="button" class="btn btn-primary" id="scanBtn">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5"/></svg>
+      Scan tab
+    </button>
   </div>
 
-  <div class="footer">
+  <footer>
     <a href="https://github.com/pwn-all/smp-plugin" target="_blank" rel="noopener noreferrer">github.com/pwn-all/smp-plugin</a>
-  </div>
+  </footer>
 
   <script src="popup.js"></script>
 </body>

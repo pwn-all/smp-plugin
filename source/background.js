@@ -473,6 +473,15 @@ async function encryptNote(plaintext) {
   };
 }
 
+let iconDataUrl = null;
+async function getIconDataUrl() {
+  if (!iconDataUrl) {
+    const bytes = new Uint8Array(await (await fetch(chrome.runtime.getURL('icons/icon48.png'))).arrayBuffer());
+    iconDataUrl = `data:image/png;base64,${btoa(String.fromCharCode(...bytes))}`;
+  }
+  return iconDataUrl;
+}
+
 function storageGet(keys) {
   return new Promise(resolve => chrome.storage.sync.get(keys, resolve));
 }
@@ -845,7 +854,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       try {
         const { apiEndpoint, ttl, pinPubkey } = await getSettings();
         if (!apiEndpoint) {
-          sendResponse({ success: false, error: 'API endpoint not configured. Open SMP - Secure Messages Plugin settings.' });
+          sendResponse({ success: false, error: 'API endpoint not configured. Open Secure Messages Plugin settings.' });
           return;
         }
         const url = await createSecureNote(msg.text, apiEndpoint, msg.ttl ?? ttl, pinPubkey);
@@ -854,6 +863,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         sendResponse({ success: false, error: err.message || 'Unknown error' });
       }
     })();
+    return true;
+  }
+
+  // The confirmation dialog lives in the page, which cannot load extension files without making
+  // them web-accessible (and the extension detectable); it gets the icon as a data URL instead.
+  if (msg?.action === 'getIcon') {
+    getIconDataUrl().then(url => sendResponse({ url }), () => sendResponse({ url: null }));
     return true;
   }
 

@@ -2,7 +2,7 @@
 
 <img src="logo.png" alt="SMP Logo" width="300" />
 
-# SMP - Secure Messages Plugin
+# Secure Messages Plugin
 
 **Automatically replaces raw secrets in chats with encrypted SecNote links.**
 

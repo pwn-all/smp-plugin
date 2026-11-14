@@ -913,111 +913,147 @@ chrome.runtime.onMessage.addListener((msg) => {
 // ─── Modal ────────────────────────────────────────────────────────────────────
 
 let modalHost = null;
+let modalKeyHandler = null;
+let modalKeyDoc = null;
 
-const MODAL_CSS = `
-  :host { all: initial; }
+// Design tokens shared with options.html and popup.html. The page's own color scheme does not
+// reach these shadow roots (all: initial), so light-dark() follows the system theme.
+const UI_TOKENS = `
+  :host {
+    all: initial;
+    color-scheme: light dark;
+    --bg:        light-dark(#f5f6fa, #0e1117);
+    --surface:   light-dark(#ffffff, #161a22);
+    --surface-2: light-dark(#f0f2f7, #1d222c);
+    --border:    light-dark(#e1e4ec, #2a303c);
+    --border-strong: light-dark(#c9cedb, #3b4352);
+    --text:      light-dark(#151a26, #e9ecf3);
+    --muted:     light-dark(#566074, #9ba4b6);
+    --accent:    light-dark(#2d5bf0, #86a6ff);
+    --on-accent: light-dark(#ffffff, #0b1020);
+    --accent-soft: color-mix(in oklab, var(--accent) 12%, transparent);
+    --danger:    light-dark(#c0262d, #ff8b8b);
+    --ring: 0 0 0 3px color-mix(in oklab, var(--accent) 45%, transparent);
+    --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
   *, *::before, *::after { box-sizing: border-box; }
+  @media (prefers-reduced-motion: reduce) { *, *::before { animation: none !important; transition: none !important; } }
+`;
 
+const MODAL_CSS = `${UI_TOKENS}
   .overlay {
-    position: fixed; inset: 0;
-    background: rgba(0,0,0,.55);
-    z-index: 2147483647;
-    display: flex; align-items: center; justify-content: center;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    font-size: 14px; color: #e2e8f0;
+    position: fixed; inset: 0; z-index: 2147483647;
+    background: rgb(8 10 16 / .5); backdrop-filter: blur(2px);
+    display: flex; align-items: center; justify-content: center; padding: 16px;
+    font: 400 14px/1.5 var(--font); color: var(--text); -webkit-font-smoothing: antialiased;
   }
   .modal {
-    background: #1e2235;
-    border: 1px solid #3a4060;
-    border-radius: 14px;
-    width: min(520px, 92vw);
-    max-height: 80vh;
-    display: flex; flex-direction: column;
-    box-shadow: 0 24px 60px rgba(0,0,0,.6);
-    overflow: hidden;
+    width: min(520px, 100%); max-height: min(80vh, 640px);
+    display: flex; flex-direction: column; overflow: hidden;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+    box-shadow: 0 24px 64px rgb(0 0 0 / .3);
+    animation: rise .16s ease-out;
   }
-  .modal-header {
-    display: flex; align-items: center; gap: 10px;
-    padding: 18px 20px 14px;
-    border-bottom: 1px solid #2e3555;
-    flex-shrink: 0;
-  }
-  .modal-header h2 { margin: 0; font-size: 16px; font-weight: 600; flex: 1; color: #f8fafc; }
-  .shield-icon { font-size: 22px; }
+  @keyframes rise { from { opacity: 0; transform: translateY(6px) scale(.99); } }
+  :focus-visible { outline: none; box-shadow: var(--ring); }
+
+  .modal-header { display: flex; align-items: flex-start; gap: 12px; padding: 18px 20px 12px; }
+  .app-icon { width: 36px; height: 36px; border-radius: 9px; flex: none; }
+  .app-icon:not([src]) { visibility: hidden; }
+  .titles { flex: 1; min-width: 0; }
+  .titles h2 { margin: 0; font-size: 17px; font-weight: 650; letter-spacing: -.01em; }
+  .subtitle { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
   .close-btn {
-    background: none; border: none; color: #94a3b8;
-    font-size: 20px; cursor: pointer; padding: 2px 6px; border-radius: 6px; line-height: 1;
+    width: 32px; height: 32px; flex: none; display: grid; place-items: center; cursor: pointer;
+    border: 0; border-radius: 8px; background: transparent; color: var(--muted);
   }
-  .close-btn:hover { background: #2e3555; color: #e2e8f0; }
+  .close-btn:hover { background: var(--surface-2); color: var(--text); }
+  .close-btn svg { width: 18px; height: 18px; }
 
-  .modal-body { padding: 16px 20px; overflow-y: auto; flex: 1; }
-  .subtitle { color: #94a3b8; margin: 0 0 14px; line-height: 1.5; }
+  .modal-body { padding: 4px 20px 16px; overflow-y: auto; flex: 1; display: grid; gap: 12px; }
 
-  .secrets-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  .secrets-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
   .secret-item {
-    display: flex; align-items: flex-start; gap: 10px;
-    background: #252a42; border: 1px solid #3a4060;
-    border-radius: 8px; padding: 10px 12px; cursor: pointer;
+    display: flex; align-items: center; gap: 12px; padding: 10px 12px; cursor: pointer;
+    border: 1px solid var(--border); border-radius: 12px; background: var(--surface);
+    transition: border-color .15s, background .15s;
   }
-  .secret-item:hover { border-color: #4a5590; }
-  .secret-item input[type=checkbox] { margin-top: 2px; accent-color: #4f7ef8; flex-shrink: 0; }
-  .secret-meta { flex: 1; min-width: 0; }
-  .secret-type {
-    display: inline-block; background: #2e3d6a; color: #8ab0ff;
-    font-size: 11px; font-weight: 600; padding: 2px 7px;
-    border-radius: 4px; margin-bottom: 5px; text-transform: uppercase; letter-spacing: .4px;
-  }
+  .secret-item:hover { border-color: var(--border-strong); }
+  .secret-item:has(input:checked) { border-color: color-mix(in oklab, var(--accent) 55%, var(--border)); background: var(--accent-soft); }
+  .secret-item input { width: 18px; height: 18px; margin: 0; flex: none; accent-color: var(--accent); cursor: pointer; }
+  .secret-meta { flex: 1; min-width: 0; display: grid; gap: 3px; cursor: pointer; }
+  .secret-type { font-size: 12px; font-weight: 650; color: var(--accent); }
   .secret-value {
-    font-family: "SF Mono", "Fira Code", monospace;
-    font-size: 12px; color: #94a3b8; word-break: break-all;
+    font: 12.5px/1.4 ui-monospace, "SF Mono", "Cascadia Code", Menlo, monospace;
+    color: var(--muted); word-break: break-all;
   }
 
-  .ttl-row {
-    display: flex; align-items: center; gap: 10px;
-    margin-top: 16px; padding-top: 14px; border-top: 1px solid #2e3555;
+  .ttl-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 4px; }
+  .ttl-row > span { color: var(--muted); font-size: 13px; }
+  .segmented { display: inline-flex; padding: 3px; gap: 2px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); }
+  .segmented input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  .segmented label {
+    min-width: 56px; min-height: 30px; padding: 0 12px; border-radius: 999px; cursor: pointer;
+    display: grid; place-items: center; font-weight: 550; font-size: 13px; color: var(--muted);
   }
-  .ttl-row label { color: #94a3b8; white-space: nowrap; }
-  .ttl-row select {
-    flex: 1; background: #252a42; border: 1px solid #3a4060;
-    color: #e2e8f0; border-radius: 6px; padding: 6px 10px; font-size: 13px;
-  }
-
-  .modal-footer {
-    display: flex; gap: 8px; padding: 14px 20px;
-    border-top: 1px solid #2e3555; flex-shrink: 0; background: #1a1f33;
-  }
-  .spacer { flex: 1; }
-  button.btn {
-    border: none; border-radius: 8px; padding: 8px 16px;
-    font-size: 13px; font-weight: 500; cursor: pointer; transition: opacity .15s;
-  }
-  button.btn:hover { opacity: .85; }
-  button.btn:disabled { opacity: .45; cursor: not-allowed; }
-  .btn-ghost   { background: #2e3555; color: #94a3b8; }
-  .btn-warning { background: #7c3b1e; color: #fca97a; }
-  .btn-primary { background: #4f7ef8; color: #fff; }
+  .segmented input:checked + label { background: var(--surface); color: var(--text); box-shadow: 0 1px 3px rgb(0 0 0 / .12); }
+  .segmented input:focus-visible + label { box-shadow: var(--ring); }
 
   .progress {
-    display: none; align-items: center; gap: 10px;
-    padding: 10px 12px; background: #1e2a50;
-    border: 1px solid #3a4060; border-radius: 8px; margin-top: 12px;
-    color: #8ab0ff; font-size: 13px;
+    display: none; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px;
+    background: var(--accent-soft); color: var(--text); font-size: 13px;
   }
   .progress.visible { display: flex; }
   .spinner {
-    width: 16px; height: 16px; border: 2px solid #3a4060;
-    border-top-color: #4f7ef8; border-radius: 50%;
-    animation: spin .7s linear infinite; flex-shrink: 0;
+    width: 16px; height: 16px; flex: none; border-radius: 50%;
+    border: 2px solid color-mix(in oklab, var(--accent) 25%, transparent); border-top-color: var(--accent);
+    animation: spin .7s linear infinite;
   }
   @keyframes spin { to { transform: rotate(360deg); } }
-
   .error-box {
-    display: none; background: #3b1a1a; border: 1px solid #7c3030;
-    border-radius: 8px; padding: 10px 14px; margin-top: 12px;
-    color: #fca5a5; font-size: 13px; line-height: 1.5;
+    display: none; padding: 10px 12px; border-radius: 10px; font-size: 13px;
+    background: color-mix(in oklab, var(--danger) 10%, var(--surface)); color: var(--danger);
   }
   .error-box.visible { display: block; }
+
+  .modal-footer {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 14px 20px;
+    border-top: 1px solid var(--border); background: var(--surface);
+  }
+  .spacer { flex: 1; }
+  button.btn {
+    min-height: 38px; padding: 0 16px; border-radius: 10px; border: 1px solid transparent; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+    font: 550 14px/1 var(--font); transition: background .15s, border-color .15s; white-space: nowrap;
+  }
+  button.btn:disabled { opacity: .5; cursor: not-allowed; }
+  button.btn svg { width: 16px; height: 16px; flex: none; }
+  .btn-ghost { background: transparent; color: var(--muted); }
+  .btn-ghost:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
+  .btn-warning { background: transparent; color: var(--danger); border-color: color-mix(in oklab, var(--danger) 45%, var(--border)); }
+  .btn-warning:hover:not(:disabled) { background: color-mix(in oklab, var(--danger) 8%, transparent); }
+  .btn-primary { background: var(--accent); color: var(--on-accent); }
+  .btn-primary:hover:not(:disabled) { background: color-mix(in oklab, var(--accent) 88%, black); }
+  @media (max-width: 460px) {
+    .modal-footer { display: grid; grid-template-columns: 1fr 1fr; }
+    .spacer { display: none; }
+    #secureBtn { grid-column: 1 / -1; order: -1; }
+  }
 `;
+
+const LOCK_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="3"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>';
+const CLOSE_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>';
+
+// The extension icon as a data URL from the service worker, fetched once per page.
+let appIconUrl = null;
+function loadAppIcon(img) {
+  if (appIconUrl) { img.src = appIconUrl; return; }
+  safeSend({ action: 'getIcon' }).then(resp => {
+    if (!resp?.url) return;
+    appIconUrl = resp.url;
+    img.src = appIconUrl;
+  }).catch(() => {});
+}
 
 function buildModalHTML(secrets, defaultTtl) {
   const items = secrets.map((s, i) => `
@@ -1025,44 +1061,42 @@ function buildModalHTML(secrets, defaultTtl) {
       <input type="checkbox" id="s${i}" checked>
       <label class="secret-meta" for="s${i}">
         <span class="secret-type">${escHtml(s.type)}</span>
-        <div class="secret-value">${escHtml(s.maskedValue || maskValue(s.value))}</div>
+        <span class="secret-value">${escHtml(s.maskedValue || maskValue(s.value))}</span>
       </label>
     </li>`).join('');
 
-  const ttlOpts = [
-    [43200,   '12 hours'],
-    [86400,   '24 hours'],
-  ].map(([v, l]) => `<option value="${v}"${v === defaultTtl ? ' selected' : ''}>${l}</option>`).join('');
+  const ttlOpts = [[43200, '12h'], [86400, '24h']].map(([v, l]) =>
+    `<input type="radio" name="ttl" id="ttl${v}" value="${v}"${v === defaultTtl ? ' checked' : ''}><label for="ttl${v}">${l}</label>`).join('');
+  const n = secrets.length;
 
   return `
     <div class="overlay" id="overlay">
-      <div class="modal" role="dialog" aria-modal="true" aria-label="Sensitive data detected">
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="smpTitle" aria-describedby="smpSubtitle">
         <div class="modal-header">
-          <span class="shield-icon">🔐</span>
-          <h2>Sensitive data detected</h2>
-          <button class="close-btn" id="closeBtn" title="Cancel">✕</button>
+          <img class="app-icon" id="appIcon" alt="">
+          <div class="titles">
+            <h2 id="smpTitle">Sensitive data detected</h2>
+            <p class="subtitle" id="smpSubtitle">${n} item${n > 1 ? 's' : ''} found. Selected ones are replaced with one-time encrypted SecNote links before sending.</p>
+          </div>
+          <button class="close-btn" id="closeBtn" type="button" aria-label="Cancel" title="Cancel">${CLOSE_SVG}</button>
         </div>
         <div class="modal-body">
-          <p class="subtitle">
-            ${secrets.length} sensitive item${secrets.length > 1 ? 's' : ''} found.
-            Select items to replace with encrypted SecNote links before sending.
-          </p>
           <ul class="secrets-list">${items}</ul>
           <div class="ttl-row">
-            <label for="ttlSel">Self-destruct after:</label>
-            <select id="ttlSel">${ttlOpts}</select>
+            <span id="ttlLabel">Link self-destructs after</span>
+            <div class="segmented" role="radiogroup" aria-labelledby="ttlLabel">${ttlOpts}</div>
           </div>
-          <div class="progress" id="progress">
+          <div class="progress" id="progress" role="status">
             <div class="spinner"></div>
             <span id="progressMsg">Solving proof-of-work…</span>
           </div>
-          <div class="error-box" id="errorBox"></div>
+          <div class="error-box" id="errorBox" role="alert"></div>
         </div>
         <div class="modal-footer">
-          <button class="btn btn-ghost" id="cancelBtn">Cancel</button>
+          <button class="btn btn-ghost" id="cancelBtn" type="button">Cancel</button>
           <div class="spacer"></div>
-          <button class="btn btn-warning" id="sendAsIsBtn">Send as-is</button>
-          <button class="btn btn-primary" id="secureBtn">🔐 Secure &amp; Send</button>
+          <button class="btn btn-warning" id="sendAsIsBtn" type="button">Send as-is</button>
+          <button class="btn btn-primary" id="secureBtn" type="button">${LOCK_SVG}Secure &amp; Send</button>
         </div>
       </div>
     </div>`;
@@ -1100,13 +1134,23 @@ function showModal(secrets, editor, targetDoc = document) {
   const progress    = shadow.getElementById('progress');
   const progressMsg = shadow.getElementById('progressMsg');
   const errorBox    = shadow.getElementById('errorBox');
-  const ttlSel      = shadow.getElementById('ttlSel');
   const checkboxes  = [...shadow.querySelectorAll('.secrets-list input[type=checkbox]')];
+  loadAppIcon(shadow.getElementById('appIcon'));
 
   const cancelScan = () => { scanInProgress = false; pendingSend = null; hideButtonProgress(); hideModal(); focusEditor(editor); };
   overlay.addEventListener('click', e => { if (e.target === overlay) cancelScan(); });
   closeBtn.addEventListener('click', cancelScan);
   cancelBtn.addEventListener('click', cancelScan);
+  // Escape cancels wherever the focus is (it usually stays in the page's composer), and the page
+  // does not see that key press.
+  modalKeyHandler = e => {
+    if (e.key !== 'Escape' || cancelBtn.disabled) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    cancelScan();
+  };
+  modalKeyDoc = targetDoc;
+  targetDoc.addEventListener('keydown', modalKeyHandler, true);
 
   sendAsIs.addEventListener('click', () => {
     hideModal();
@@ -1125,7 +1169,7 @@ function showModal(secrets, editor, targetDoc = document) {
     progress.classList.add('visible');
     errorBox.classList.remove('visible');
 
-    const chosenTtl = parseInt(ttlSel.value, 10);
+    const chosenTtl = parseInt(shadow.querySelector('input[name=ttl]:checked')?.value || String(ttl), 10);
     const selected = selectedIndices.map(i => secrets[i]);
     const { numbered, bundleText } = buildBundle(selected, getEditorText(editor));
 
@@ -1171,6 +1215,7 @@ function showModal(secrets, editor, targetDoc = document) {
 
 function hideModal() {
   if (modalHost) { modalHost.remove(); modalHost = null; }
+  if (modalKeyHandler) { modalKeyDoc?.removeEventListener('keydown', modalKeyHandler, true); modalKeyHandler = modalKeyDoc = null; }
 }
 
 // The dialog of a frame's script can sit in this document (iframe composers), so match it by id.
@@ -1668,24 +1713,22 @@ function showButtonProgress(button) {
 
   const shadow = progressHost.attachShadow({ mode: 'open' });
   shadow.innerHTML = `
-    <style>
-      :host { all: initial; }
+    <style>${UI_TOKENS}
       .pill {
         position: fixed; z-index: 2147483647;
-        display: flex; align-items: center; gap: 7px;
-        background: #1e2235; border: 1px solid #2e3555;
-        border-radius: 20px; padding: 5px 12px 5px 9px;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-        font-size: 12px; color: #94a3b8;
-        box-shadow: 0 4px 14px rgba(0,0,0,.45);
+        display: flex; align-items: center; gap: 8px;
+        background: var(--surface); border: 1px solid var(--border);
+        border-radius: 999px; padding: 6px 12px 6px 10px;
+        font: 550 12px/1.2 var(--font); color: var(--text);
+        box-shadow: 0 6px 20px rgb(0 0 0 / .18);
         pointer-events: none; white-space: nowrap;
         animation: fadein .15s ease;
       }
       @keyframes fadein { from { opacity:0; transform:translateY(4px); } to { opacity:1; transform:none; } }
       .spinner {
-        width: 13px; height: 13px; flex-shrink: 0;
-        border: 2px solid #2e3555; border-top-color: #4f7ef8;
-        border-radius: 50%; animation: spin .65s linear infinite;
+        width: 13px; height: 13px; flex-shrink: 0; border-radius: 50%;
+        border: 2px solid color-mix(in oklab, var(--accent) 25%, transparent); border-top-color: var(--accent);
+        animation: spin .65s linear infinite;
       }
       @keyframes spin { to { transform: rotate(360deg); } }
     </style>
@@ -1722,19 +1765,19 @@ function showManualSendHint(editor, message = 'Secured. Press Enter or Send agai
 
   const shadow = manualSendHintHost.attachShadow({ mode: 'open' });
   shadow.innerHTML = `
-    <style>
-      :host { all: initial; }
+    <style>${UI_TOKENS}
       .hint {
         position: fixed; z-index: 2147483647;
-        background: #1e2235; border: 1px solid #2e3555;
-        border-radius: 8px; padding: 7px 10px;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-        font-size: 12px; color: #e2e8f0;
-        box-shadow: 0 6px 18px rgba(0,0,0,.45);
+        display: flex; align-items: center; gap: 7px;
+        background: var(--surface); border: 1px solid var(--border);
+        border-radius: 10px; padding: 7px 11px;
+        font: 550 12px/1.3 var(--font); color: var(--text);
+        box-shadow: 0 6px 20px rgb(0 0 0 / .18);
         pointer-events: none; white-space: nowrap;
       }
+      .hint svg { width: 14px; height: 14px; color: var(--accent); flex: none; }
     </style>
-    <div class="hint">${escHtml(message)}</div>`;
+    <div class="hint" role="status">${LOCK_SVG}${escHtml(message)}</div>`;
 
   const hint = shadow.querySelector('.hint');
   const top = rect ? Math.max(8, rect.top - 38) : 12;

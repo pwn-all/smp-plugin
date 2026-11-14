@@ -1,4 +1,4 @@
-# Privacy Policy — SMP: Secure Messages Plugin
+# Privacy Policy — Secure Messages Plugin
 
 **Extension ID:** jemiilpiknbpngahejaoiangkjenajjb  
 **Last updated:** 2026-06-01
@@ -7,7 +7,7 @@
 
 ## 1. Overview
 
-SMP (Secure Messages Plugin) is a Chrome extension that detects passwords, API keys, tokens, and other secrets in web-based messaging apps and replaces them with end-to-end encrypted [SecNote](https://github.com/pwn-all/secure-notes) links before sending. Source code is available at [github.com/pwn-all/smp-plugin](https://github.com/pwn-all/smp-plugin).
+Secure Messages Plugin (SMP) is a Chrome extension that detects passwords, API keys, tokens, and other secrets in web-based messaging apps and replaces them with end-to-end encrypted [SecNote](https://github.com/pwn-all/secure-notes) links before sending. Source code is available at [github.com/pwn-all/smp-plugin](https://github.com/pwn-all/smp-plugin).
 
 The developer of this extension **does not operate any servers, does not collect any user data, and does not receive any telemetry or analytics** from the extension.
 
