@@ -56,6 +56,7 @@ const DEFAULTS = {
   autoReplace:     false,
   statEnabled:     true,
   statSensitivity: 'medium',
+  disabledBuiltins: [],
 };
 
 function normalizeEnabledPatterns(enabled) {
@@ -157,9 +158,52 @@ function sendMessage(message) {
   return new Promise(resolve => chrome.runtime.sendMessage(message, resolve));
 }
 
+// Built-in sites; ids match background.js BUILTIN_SITES and bridge.js PLATFORM_RULES.
+const BUILTIN_SITES = [
+  { id: 'slack',    label: 'Slack',           where: 'app.slack.com' },
+  { id: 'discord',  label: 'Discord',         where: 'discord.com' },
+  { id: 'telegram', label: 'Telegram Web',    where: 'web.telegram.org' },
+  { id: 'teams',    label: 'Microsoft Teams', where: 'teams.live.com' },
+  { id: 'whatsapp', label: 'WhatsApp Web',    where: 'web.whatsapp.com' },
+  { id: 'gchat',    label: 'Google Chat',     where: 'chat.google.com, also inside Gmail' },
+  { id: 'linkedin', label: 'LinkedIn messages', where: 'www.linkedin.com, message fields only' },
+  { id: 'gmail',    label: 'Gmail',           where: 'mail.google.com' },
+  { id: 'proton',   label: 'Proton Mail',     where: 'mail.proton.me' },
+  { id: 'owa',      label: 'Outlook Web App', where: 'any site under /owa/' },
+];
+
+const $ = id => document.getElementById(id);
+
+// ─── Status line ──────────────────────────────────────────────────────────────
+
+let statusTimer = null;
+function showSaveStatus(text, isError = false) {
+  const msg = $('saveMsg');
+  msg.textContent = text;
+  msg.classList.toggle('err', isError);
+  msg.classList.add('visible');
+  clearTimeout(statusTimer);
+  statusTimer = setTimeout(() => msg.classList.remove('visible'), isError ? 5000 : 2000);
+}
+
+function storageGet(keys) {
+  return new Promise(resolve => chrome.storage.sync.get(keys, resolve));
+}
+
+function storageSet(values) {
+  return new Promise((resolve, reject) => chrome.storage.sync.set(values, () => {
+    const err = chrome.runtime.lastError;
+    if (err) reject(new Error(err.message)); else resolve();
+  }));
+}
+
+function normalizeApiEndpointSafe(raw) {
+  try { return normalizeApiEndpoint(String(raw || '').split('#')[0]); } catch { return ''; }
+}
+
 // ─── Pattern checkboxes ───────────────────────────────────────────────────────
 
-const grid = document.getElementById('patternsGrid');
+const grid = $('patternsGrid');
 ALL_PATTERNS.forEach(({ id, label }) => {
   const item = document.createElement('label');
   item.className = 'pattern-item';
@@ -168,358 +212,131 @@ ALL_PATTERNS.forEach(({ id, label }) => {
   checkbox.dataset.id = id;
   checkbox.checked = true;
   const text = document.createElement('span');
-  text.className = 'pattern-label';
   text.textContent = label;
   item.append(checkbox, text);
   grid.appendChild(item);
 });
 
 function getCheckedPatterns() {
-  return [...grid.querySelectorAll('input[type=checkbox]')]
-    .filter(cb => cb.checked)
-    .map(cb => cb.dataset.id);
+  return [...grid.querySelectorAll('input[type=checkbox]')].filter(cb => cb.checked).map(cb => cb.dataset.id);
 }
 
 function setCheckedPatterns(enabled) {
-  grid.querySelectorAll('input[type=checkbox]').forEach(cb => {
-    cb.checked = enabled.includes(cb.dataset.id);
-  });
+  grid.querySelectorAll('input[type=checkbox]').forEach(cb => { cb.checked = enabled.includes(cb.dataset.id); });
 }
 
-// ─── Custom rules ─────────────────────────────────────────────────────────────
+// ─── TTL ──────────────────────────────────────────────────────────────────────
 
-/** In-memory rule list — serialised to storage on Save. */
-let customRules = [];
-
-function newRuleId() {
-  return 'rule_' + Math.random().toString(36).slice(2, 10);
+function getTtl() {
+  return parseInt(document.querySelector('input[name=ttl]:checked')?.value || String(DEFAULTS.ttl), 10);
 }
 
-/**
- * Test whether a glob pattern string can be turned into a valid RegExp.
- * Mirrors the matchUrlPattern logic in bridge.js.
- */
-function isValidPattern(pattern) {
-  if (!pattern.trim()) return false;
-  if (customRuleInjectionMatches(pattern).length === 0) return false;
-  try {
-    let reStr = '';
-    for (let i = 0; i < pattern.length; i++) {
-      const ch = pattern[i];
-      if (ch === '*' && pattern[i + 1] === '*') { reStr += '.*'; i++; }
-      else if (ch === '*') { reStr += '[^/]*'; }
-      else if (ch === '?') { reStr += '.'; }
-      else { reStr += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&'); }
-    }
-    new RegExp('^' + reStr + '$', 'i');
-    return true;
-  } catch {
-    return false;
-  }
+function setTtl(ttl) {
+  const radio = document.querySelector(`input[name=ttl][value="${Number(ttl) === 43200 ? 43200 : 86400}"]`);
+  if (radio) radio.checked = true;
 }
 
-function renderCustomRules() {
-  const list = document.getElementById('rulesList');
-  list.innerHTML = '';
+// ─── Server key (!) ───────────────────────────────────────────────────────────
 
-  if (customRules.length === 0) {
-    const empty = document.createElement('p');
-    empty.className = 'rules-empty';
-    empty.textContent = 'No custom sites yet. Click "+ Add site" to add one.';
-    list.appendChild(empty);
-    return;
-  }
+let trustedKeys = [];
 
-  for (const rule of customRules) {
-    const item = document.createElement('div');
-    item.className = 'rule-item';
-    item.dataset.id = rule.id;
-
-    // ── Enable toggle ──────────────────────────────────────────────────────────
-    const enLabel = document.createElement('label');
-    enLabel.className = 'rule-en-label';
-    enLabel.title = 'Enable / disable';
-    const enCb = document.createElement('input');
-    enCb.type = 'checkbox';
-    enCb.className = 'rule-en';
-    enCb.checked = rule.enabled !== false;
-    enCb.addEventListener('change', () => {
-      const r = customRules.find(x => x.id === rule.id);
-      if (r) r.enabled = enCb.checked;
-    });
-    enLabel.appendChild(enCb);
-
-    // ── Pattern input (row 1) ──────────────────────────────────────────────────
-    const patInput = document.createElement('input');
-    patInput.type = 'text';
-    patInput.className = 'rule-pattern';
-    patInput.placeholder = '*://chat.yourcompany.com/**';
-    patInput.value = rule.pattern || '';
-    patInput.spellcheck = false;
-
-    const validatePattern = () => {
-      const valid = isValidPattern(patInput.value);
-      patInput.classList.toggle('invalid', !valid && patInput.value.trim() !== '');
-    };
-    patInput.addEventListener('input', () => {
-      const r = customRules.find(x => x.id === rule.id);
-      if (r) r.pattern = patInput.value.trim();
-      validatePattern();
-    });
-    validatePattern();
-
-    // ── Delete button (row 1) ──────────────────────────────────────────────────
-    const delBtn = document.createElement('button');
-    delBtn.type = 'button';
-    delBtn.className = 'rule-del';
-    delBtn.title = 'Remove this site';
-    delBtn.textContent = '✕';
-    delBtn.addEventListener('click', () => {
-      customRules = customRules.filter(x => x.id !== rule.id);
-      renderCustomRules();
-    });
-
-    // ── Input type + CSS selector (row 2) ─────────────────────────────────────
-    const selectorRow = document.createElement('div');
-    selectorRow.className = 'rule-selectors';
-
-    const typeSelect = document.createElement('select');
-    typeSelect.className = 'rule-input-type';
-    typeSelect.title = 'Element type of the message input';
-    [
-      { value: 'div',      label: 'div (contenteditable)' },
-      { value: 'textarea', label: 'textarea' },
-      { value: 'input',    label: 'input[type=text]' },
-    ].forEach(({ value, label }) => {
-      const opt = document.createElement('option');
-      opt.value = value;
-      opt.textContent = label;
-      typeSelect.appendChild(opt);
-    });
-    typeSelect.value = ['div', 'textarea', 'input'].includes(rule.inputType) ? rule.inputType : 'div';
-    typeSelect.addEventListener('change', () => {
-      const r = customRules.find(x => x.id === rule.id);
-      if (r) r.inputType = typeSelect.value;
-    });
-
-    const selectorInput = document.createElement('input');
-    selectorInput.type = 'text';
-    selectorInput.className = 'rule-selector';
-    selectorInput.placeholder = '.class-name or #element-id (optional)';
-    selectorInput.value = rule.inputSelector || '';
-    selectorInput.spellcheck = false;
-    selectorInput.title = 'CSS class (.foo) or ID (#bar) to target only the message input, not all fields on the page';
-    selectorInput.addEventListener('input', () => {
-      const r = customRules.find(x => x.id === rule.id);
-      if (r) r.inputSelector = selectorInput.value.trim();
-    });
-
-    selectorRow.append(typeSelect, selectorInput);
-
-    // ── Optional label (row 3) ────────────────────────────────────────────────
-    const labelInput = document.createElement('input');
-    labelInput.type = 'text';
-    labelInput.className = 'rule-label';
-    labelInput.placeholder = 'Label (optional)';
-    labelInput.value = rule.label || '';
-    labelInput.addEventListener('input', () => {
-      const r = customRules.find(x => x.id === rule.id);
-      if (r) r.label = labelInput.value.trim();
-    });
-
-    item.append(enLabel, patInput, delBtn, selectorRow, labelInput);
-    list.appendChild(item);
-  }
-}
-
-document.getElementById('addRuleBtn').addEventListener('click', () => {
-  customRules.push({ id: newRuleId(), pattern: '', label: '', enabled: true, inputType: 'div', inputSelector: '' });
-  renderCustomRules();
-  // Focus the new pattern input
-  const inputs = document.querySelectorAll('#rulesList .rule-pattern');
-  inputs[inputs.length - 1]?.focus();
-});
-
-// ─── Load saved settings ──────────────────────────────────────────────────────
-
-chrome.storage.sync.get(DEFAULTS, settings => {
-  const storageError = chrome.runtime.lastError;
-  if (storageError) {
-    console.warn('Failed to load settings from chrome.storage.sync:', storageError.message || storageError);
-  }
-  document.getElementById('apiEndpoint').value = settings.apiEndpoint || '';
-  document.getElementById('ttlSel').value      = String(settings.ttl ?? 86400);
-  document.getElementById('pinPubkeyCb').checked  = settings.pinPubkey !== false;
-  document.getElementById('autoReplaceCb').checked = settings.autoReplace === true;
-  document.getElementById('statEnabledCb').checked  = settings.statEnabled !== false;
-  document.getElementById('statSensitivitySel').value = settings.statSensitivity ?? 'medium';
-  setCheckedPatterns(normalizeEnabledPatterns(settings.enabledPatterns));
-  customRules = Array.isArray(settings.customRules) ? settings.customRules : [];
-  renderCustomRules();
-  loadTrustedServersTable();
-});
-
-// ─── Trusted servers table ────────────────────────────────────────────────────
-
-async function loadTrustedServersTable() {
-  const wrap = document.getElementById('trustedServersWrap');
+async function loadTrustedKeys() {
   const resp = await sendMessage({ action: 'getTrustedKeys' });
-  const keys = resp?.keys ?? [];
-
-  wrap.innerHTML = '';
-
-  if (keys.length === 0) {
-    const p = document.createElement('p');
-    p.className = 'trusted-empty';
-    p.textContent = 'No trusted servers yet. Test a connection to add one.';
-    wrap.appendChild(p);
-    return;
-  }
-
-  // Read current configured endpoint to mark "Using"
-  const currentEndpoint = normalizeApiEndpointSafe(document.getElementById('apiEndpoint').value);
-
-  const table = document.createElement('table');
-  table.className = 'trusted-table';
-  table.innerHTML = '<thead><tr>' +
-    '<th class="trusted-col-using">Using</th>' +
-    '<th>Server</th>' +
-    '<th class="trusted-col-pubkey">Pub key</th>' +
-    '<th class="trusted-col-del"></th>' +
-    '</tr></thead>';
-  const tbody = document.createElement('tbody');
-
-  for (const { endpoint, pubkey } of keys) {
-    const tr = document.createElement('tr');
-
-    const tdUsing = document.createElement('td');
-    tdUsing.className = 'trusted-col-using';
-    if (endpoint === currentEndpoint) {
-      const dot = document.createElement('span');
-      dot.className = 'trusted-using-dot';
-      dot.title = 'Currently configured';
-      tdUsing.appendChild(dot);
-    }
-
-    const tdServer = document.createElement('td');
-    const serverSpan = document.createElement('span');
-    serverSpan.className = 'trusted-server';
-    serverSpan.textContent = endpoint;
-    tdServer.appendChild(serverSpan);
-
-    const tdKey = document.createElement('td');
-    tdKey.className = 'trusted-col-pubkey';
-    const fpSpan = document.createElement('span');
-    fpSpan.className = 'trusted-fp';
-    fpSpan.title = pubkey;
-    fpSpan.textContent = `${pubkey.slice(0, 8)}…${pubkey.slice(-4)}`;
-    tdKey.appendChild(fpSpan);
-
-    const tdDel = document.createElement('td');
-    tdDel.className = 'trusted-col-del';
-    const delBtn = document.createElement('button');
-    delBtn.type = 'button';
-    delBtn.className = 'trusted-del';
-    delBtn.title = 'Remove trust for this server';
-    delBtn.textContent = '✕';
-    delBtn.addEventListener('click', async () => {
-      await sendMessage({ action: 'removeTrustedKey', endpoint });
-      loadTrustedServersTable();
-    });
-    tdDel.appendChild(delBtn);
-
-    tr.append(tdUsing, tdServer, tdKey, tdDel);
-    tbody.appendChild(tr);
-  }
-
-  table.appendChild(tbody);
-  wrap.appendChild(table);
+  trustedKeys = resp?.keys ?? [];
+  renderKeyBadge();
 }
 
-function normalizeApiEndpointSafe(raw) {
-  try { return normalizeApiEndpoint(raw); } catch { return ''; }
+function renderKeyBadge() {
+  const endpoint = normalizeApiEndpointSafe($('apiEndpoint').value);
+  const pubkey = trustedKeys.find(k => k.endpoint === endpoint)?.pubkey || null;
+  const badge = $('keyBadge');
+  badge.dataset.state = pubkey ? 'trusted' : endpoint ? 'untrusted' : 'none';
+  badge.setAttribute('aria-label', pubkey ? 'Server key: trusted' : endpoint ? 'Server key: not verified' : 'Server key');
+  $('keyPopTitle').textContent = pubkey ? 'Trusted server key' : 'Server key not verified';
+  $('keyPopText').textContent = pubkey
+    ? `Responses from ${endpoint} must be signed with this key. Fingerprint ${pubkey.slice(0, 8)}…${pubkey.slice(-4)}.`
+    : endpoint
+      ? 'Press Test connection, compare the key with your server admin and choose Trust this server.'
+      : 'Enter your SecNote server first.';
+  $('keyPopKey').textContent = pubkey || '';
+  $('keyPopKey').hidden = !pubkey;
+  $('keyPopActions').hidden = !pubkey;
 }
+
+$('apiEndpoint').addEventListener('input', renderKeyBadge);
+
+$('keyCopyBtn').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText($('keyPopKey').textContent);
+    $('keyCopyBtn').textContent = 'Copied';
+    setTimeout(() => { $('keyCopyBtn').textContent = 'Copy key'; }, 1500);
+  } catch {}
+});
+
+$('keyForgetBtn').addEventListener('click', async () => {
+  const endpoint = normalizeApiEndpointSafe($('apiEndpoint').value);
+  if (!endpoint) return;
+  await sendMessage({ action: 'removeTrustedKey', endpoint });
+  $('keyPop').hidePopover();
+  await loadTrustedKeys();
+  showSaveStatus('Key forgotten: test the connection to trust the server again.');
+});
 
 // ─── TOFU panel ───────────────────────────────────────────────────────────────
 
-let _pendingTofuEndpoint = null;
-let _pendingTofuPubkey   = null;
+let pendingTofu = null;
 
 function showTofuPanel(endpoint, pubkey, mismatchMsg) {
-  _pendingTofuEndpoint = endpoint;
-  _pendingTofuPubkey   = pubkey;
-
-  document.getElementById('tofuFullKey').textContent = pubkey;
-  document.getElementById('tofuFingerprint').textContent =
-    `${pubkey.slice(0, 8)}…${pubkey.slice(-4)}`;
-
-  const mismatchEl = document.getElementById('tofuMismatch');
-  if (mismatchMsg) {
-    mismatchEl.textContent = mismatchMsg;
-    mismatchEl.style.display = '';
-  } else {
-    mismatchEl.style.display = 'none';
-  }
-
-  document.getElementById('tofuPanel').classList.add('visible');
+  pendingTofu = { endpoint, pubkey };
+  $('tofuFullKey').textContent = pubkey;
+  $('tofuFingerprint').textContent = `${pubkey.slice(0, 8)}…${pubkey.slice(-4)}`;
+  const mismatchEl = $('tofuMismatch');
+  mismatchEl.textContent = mismatchMsg || '';
+  mismatchEl.style.display = mismatchMsg ? '' : 'none';
+  $('tofuPanel').classList.add('visible');
 }
 
 function hideTofuPanel() {
-  document.getElementById('tofuPanel').classList.remove('visible');
-  _pendingTofuEndpoint = null;
-  _pendingTofuPubkey   = null;
+  $('tofuPanel').classList.remove('visible');
+  pendingTofu = null;
 }
 
-document.getElementById('tofuDismissBtn').addEventListener('click', hideTofuPanel);
+$('tofuDismissBtn').addEventListener('click', hideTofuPanel);
 
-document.getElementById('tofuTrustBtn').addEventListener('click', async () => {
-  if (!_pendingTofuEndpoint || !_pendingTofuPubkey) return;
-  const trustBtn = document.getElementById('tofuTrustBtn');
+$('tofuTrustBtn').addEventListener('click', async () => {
+  if (!pendingTofu) return;
+  const trustBtn = $('tofuTrustBtn');
   trustBtn.disabled = true;
-  const resp = await sendMessage({
-    action: 'trustPubkey',
-    endpoint: _pendingTofuEndpoint,
-    pubkey:   _pendingTofuPubkey,
-  });
+  const resp = await sendMessage({ action: 'trustPubkey', ...pendingTofu });
   trustBtn.disabled = false;
   if (resp?.success) {
     hideTofuPanel();
-    loadTrustedServersTable();
-    // Update the test result banner to reflect trusted state
-    const result = document.getElementById('testResult');
-    result.textContent = '✓ Server trusted — key pinned';
-    result.className = 'ok';
+    await loadTrustedKeys();
+    $('testResult').textContent = '✓ Server trusted — key pinned';
+    $('testResult').className = 'ok';
   }
 });
 
 // ─── Test connection ──────────────────────────────────────────────────────────
 
-document.getElementById('testBtn').addEventListener('click', async () => {
-  const endpointInput = document.getElementById('apiEndpoint');
-  const testBtn = document.getElementById('testBtn');
-  const result  = document.getElementById('testResult');
-
-  result.style.cssText = '';
+$('testBtn').addEventListener('click', async () => {
+  const endpointInput = $('apiEndpoint');
+  const testBtn = $('testBtn');
+  const result = $('testResult');
   result.className = '';
   hideTofuPanel();
 
-  // Extract optional #fragment as pinned key before normalizing
+  // An optional #fragment is a key to check the server against.
   const rawValue = endpointInput.value.trim();
-  let pinnedKey = null;
-  let rawForNormalize = rawValue;
-  try {
-    const hashIdx = rawValue.indexOf('#');
-    if (hashIdx !== -1) {
-      pinnedKey      = rawValue.slice(hashIdx + 1) || null;
-      rawForNormalize = rawValue.slice(0, hashIdx);
-    }
-  } catch {}
+  const hashIdx = rawValue.indexOf('#');
+  const pinnedKey = hashIdx !== -1 ? rawValue.slice(hashIdx + 1) || null : null;
 
   let endpoint;
   try {
-    endpoint = normalizeApiEndpoint(rawForNormalize);
+    endpoint = normalizeApiEndpoint(hashIdx !== -1 ? rawValue.slice(0, hashIdx) : rawValue);
     endpointInput.value = endpoint;
     endpointInput.classList.remove('error');
+    renderKeyBadge();
   } catch (err) {
     result.textContent = `✗ ${err.message}`;
     result.className = 'err';
@@ -527,8 +344,7 @@ document.getElementById('testBtn').addEventListener('click', async () => {
   }
 
   try {
-    const granted = await requestOrigins([endpointPermissionOrigin(endpoint)]);
-    if (!granted) {
+    if (!(await requestOrigins([endpointPermissionOrigin(endpoint)]))) {
       result.textContent = '✗ Permission denied for this server.';
       result.className = 'err';
       return;
@@ -540,22 +356,16 @@ document.getElementById('testBtn').addEventListener('click', async () => {
   }
 
   testBtn.disabled = true;
-  const origLabel = testBtn.textContent;
   testBtn.textContent = 'Testing…';
   result.textContent = 'Testing…';
   result.className = 'loading';
-
   try {
     const resp = await sendMessage({ action: 'testEndpoint', endpoint, pinnedKey });
     result.textContent = '';
-
     if (resp?.success) {
       const lead = document.createElement('span');
-      lead.textContent = resp.isTrusted
-        ? '✓ Connected — key verified'
-        : '✓ Reachable — trust pending';
+      lead.textContent = resp.isTrusted ? '✓ Connected — key verified' : '✓ Reachable — trust pending';
       result.appendChild(lead);
-
       if (resp.pubkey) {
         const fp = document.createElement('span');
         fp.className = 'key-fp';
@@ -563,22 +373,15 @@ document.getElementById('testBtn').addEventListener('click', async () => {
         fp.textContent = `(${resp.pubkey.slice(0, 8)}…${resp.pubkey.slice(-4)})`;
         result.appendChild(fp);
       }
-
       const parts = [];
-      if (Array.isArray(resp.ttls) && resp.ttls.length) {
-        parts.push('TTLs ' + resp.ttls.map(v => `${Math.round(v / 3600)}h`).join(' / '));
-      }
+      if (Array.isArray(resp.ttls) && resp.ttls.length) parts.push('TTLs ' + resp.ttls.map(v => `${Math.round(v / 3600)}h`).join(' / '));
       if (typeof resp.bits === 'number') parts.push(`PoW Argon2id ${resp.bits} bits × ${resp.rounds}`);
       if (parts.length) result.append(' · ' + parts.join(' · '));
-
       result.className = 'ok';
-
-      // Show TOFU panel for new servers, with optional mismatch warning
       if (!resp.isTrusted || resp.pinMatch === 'mismatch') {
-        const mismatch = resp.pinMatch === 'mismatch'
-          ? '⚠ Key in URL does not match the server\'s actual public key. Do not trust unless you can verify this with your server admin.'
-          : null;
-        showTofuPanel(resp.endpoint, resp.pubkey, mismatch);
+        showTofuPanel(resp.endpoint, resp.pubkey, resp.pinMatch === 'mismatch'
+          ? '⚠ The key in the URL does not match the server\'s public key. Do not trust it unless your server admin confirms the change.'
+          : null);
       }
     } else {
       result.textContent = `✗ ${resp?.error || 'Connection failed'}`;
@@ -589,26 +392,217 @@ document.getElementById('testBtn').addEventListener('click', async () => {
     result.className = 'err';
   } finally {
     testBtn.disabled = false;
-    testBtn.textContent = origLabel;
+    testBtn.textContent = 'Test connection';
   }
 });
 
-// ─── Save ─────────────────────────────────────────────────────────────────────
+// ─── Sites: built-in and custom pills (saved at once) ─────────────────────────
 
-function showSaveStatus(text, isError = false) {
-  const msg = document.getElementById('saveMsg');
-  msg.textContent = text;
-  msg.style.color = isError ? '#fca5a5' : '';
-  msg.classList.add('visible');
-  setTimeout(() => msg.classList.remove('visible'), isError ? 3500 : 2000);
+let customRules = [];
+let disabledBuiltins = [];
+
+function ruleHost(rule) {
+  return String(rule?.pattern || '').match(/^(?:\*|https?):\/\/([^/]+)/i)?.[1] || rule?.pattern || '';
 }
 
-document.getElementById('saveBtn').addEventListener('click', async () => {
-  const endpointInput = document.getElementById('apiEndpoint');
+async function refreshCustomScripts() {
+  const refreshed = await sendMessage({ action: 'refreshContentScripts' }).catch(() => null);
+  if (refreshed?.success === false) {
+    showSaveStatus(`Saved, but custom sites are inactive: ${refreshed.error}`, true);
+    return false;
+  }
+  return true;
+}
+
+function renderBuiltinPills() {
+  const wrap = $('builtinPills');
+  wrap.replaceChildren(...BUILTIN_SITES.map(site => {
+    const on = !disabledBuiltins.includes(site.id);
+    const pill = document.createElement('button');
+    pill.type = 'button';
+    pill.className = 'pill';
+    pill.dataset.site = site.id;
+    pill.textContent = site.label;
+    pill.title = `${site.where} — ${on ? 'on' : 'off'}`;
+    pill.setAttribute('aria-pressed', String(on));
+    pill.addEventListener('click', async () => {
+      const next = on ? [...disabledBuiltins, site.id] : disabledBuiltins.filter(id => id !== site.id);
+      try {
+        await storageSet({ disabledBuiltins: next });
+        disabledBuiltins = next;
+        renderBuiltinPills();
+        wrap.querySelector(`[data-site="${site.id}"]`)?.focus();
+        showSaveStatus(`✓ ${site.label} ${on ? 'off' : 'on'}`);
+      } catch (err) {
+        showSaveStatus(err.message, true);
+      }
+    });
+    return pill;
+  }));
+}
+
+const TRASH_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6"/></svg>';
+
+function renderCustomPills() {
+  const wrap = $('customPills');
+  $('customEmpty').hidden = customRules.length > 0;
+  wrap.hidden = customRules.length === 0;
+  wrap.replaceChildren(...customRules.map(rule => {
+    const host = ruleHost(rule);
+    const on = rule.enabled !== false;
+    const group = document.createElement('span');
+    group.className = 'pill-group';
+    group.dataset.rule = rule.id;
+
+    const pill = document.createElement('button');
+    pill.type = 'button';
+    pill.className = 'pill pill-main';
+    pill.textContent = host;
+    pill.title = `${rule.pattern}${rule.inputSelector ? ` · ${rule.inputSelector}` : ''} — ${on ? 'on' : 'off'}`;
+    pill.setAttribute('aria-pressed', String(on));
+    pill.addEventListener('click', () => toggleCustomRule(rule.id));
+
+    const sep = document.createElement('span');
+    sep.className = 'pill-sep';
+    sep.setAttribute('aria-hidden', 'true');
+    sep.textContent = '|';
+
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'pill-del';
+    del.setAttribute('aria-label', `Remove ${host}`);
+    del.title = `Remove ${host}`;
+    del.innerHTML = TRASH_SVG;
+    del.addEventListener('click', () => confirmRemoveRule(rule.id));
+
+    group.append(pill, sep, del);
+    return group;
+  }));
+}
+
+async function toggleCustomRule(id) {
+  const rule = customRules.find(r => r.id === id);
+  if (!rule) return;
+  const enable = rule.enabled === false;
+  try {
+    // Switching a site back on may need its access again (it is dropped when a site is removed).
+    if (enable && !(await requestOrigins(customRuleInjectionMatches(rule.pattern)))) {
+      showSaveStatus('Permission denied', true);
+      return;
+    }
+    const next = customRules.map(r => (r.id === id ? { ...r, enabled: enable } : r));
+    await storageSet({ customRules: next });
+    customRules = next;
+    renderCustomPills();
+    $('customPills').querySelector(`[data-rule="${id}"] .pill-main`)?.focus();
+    if (await refreshCustomScripts()) showSaveStatus(`✓ ${ruleHost(rule)} ${enable ? 'on' : 'off'}`);
+  } catch (err) {
+    showSaveStatus(err.message || 'Failed to save', true);
+  }
+}
+
+function confirmRemoveRule(id) {
+  const rule = customRules.find(r => r.id === id);
+  if (!rule) return;
+  const dlg = $('confirmDlg');
+  $('confirmTitle').textContent = `Remove ${ruleHost(rule)}?`;
+  $('confirmText').textContent = 'SMP stops checking messages on this site and gives up its access to it. You can add it again from the site\'s message field.';
+  dlg.returnValue = '';
+  dlg.onclose = () => { if (dlg.returnValue === 'ok') removeRule(id); };
+  dlg.showModal();
+}
+
+async function removeRule(id) {
+  const rule = customRules.find(r => r.id === id);
+  if (!rule) return;
+  const next = customRules.filter(r => r.id !== id);
+  try {
+    await storageSet({ customRules: next });
+    customRules = next;
+    renderCustomPills();
+    // Give the site's access back unless another rule or the server still needs it.
+    const endpoint = normalizeApiEndpointSafe($('apiEndpoint').value);
+    const kept = new Set([...next.flatMap(r => customRuleInjectionMatches(r.pattern)), ...(endpoint ? [endpointPermissionOrigin(endpoint)] : [])]);
+    const drop = customRuleInjectionMatches(rule.pattern).filter(o => !kept.has(o));
+    if (drop.length) chrome.permissions?.remove?.({ origins: drop }, () => void chrome.runtime.lastError);
+    if (await refreshCustomScripts()) showSaveStatus(`✓ ${ruleHost(rule)} removed`);
+  } catch (err) {
+    showSaveStatus(err.message || 'Failed to remove', true);
+  }
+}
+
+// Sites added from a page's context menu while this page is open.
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'sync') return;
+  if (changes.customRules) {
+    customRules = Array.isArray(changes.customRules.newValue) ? changes.customRules.newValue : [];
+    renderCustomPills();
+  }
+  if (changes.disabledBuiltins) {
+    disabledBuiltins = Array.isArray(changes.disabledBuiltins.newValue) ? changes.disabledBuiltins.newValue : [];
+    renderBuiltinPills();
+  }
+});
+
+// ─── Add a site asked for by the context menu (when Chrome could not ask there) ─
+
+async function handleAddSiteRequest() {
+  const params = new URLSearchParams(location.hash.slice(1));
+  const host = params.get('add-site');
+  if (!host) return;
+  history.replaceState(null, '', location.pathname);
+  const tabId = /^\d+$/.test(params.get('tab') || '') ? Number(params.get('tab')) : null;
+  const origins = customRuleInjectionMatches(`*://${host}/**`);
+  if (!origins.length) return;
+  const dlg = $('addSiteDlg');
+  $('addSiteHost').textContent = host;
+  dlg.returnValue = '';
+  dlg.onclose = async () => {
+    if (dlg.returnValue !== 'ok') return;
+    try {
+      if (!(await requestOrigins(origins))) { showSaveStatus('Permission denied', true); return; }
+      const resp = await sendMessage({ action: 'addCustomSite', host, tabId });
+      if (resp?.success) showSaveStatus(`✓ ${host} added`);
+      else showSaveStatus(resp?.error || 'Failed to add the site', true);
+    } catch (err) {
+      showSaveStatus(err.message, true);
+    }
+  };
+  dlg.showModal();
+}
+
+// ─── Load ─────────────────────────────────────────────────────────────────────
+
+function applyForm(settings) {
+  $('apiEndpoint').value = settings.apiEndpoint || '';
+  setTtl(settings.ttl ?? DEFAULTS.ttl);
+  $('pinPubkeyCb').checked = settings.pinPubkey !== false;
+  $('autoReplaceCb').checked = settings.autoReplace === true;
+  $('statEnabledCb').checked = settings.statEnabled !== false;
+  $('statSensitivitySel').value = settings.statSensitivity ?? 'medium';
+  setCheckedPatterns(normalizeEnabledPatterns(settings.enabledPatterns));
+}
+
+chrome.storage.sync.get(DEFAULTS, settings => {
+  const storageError = chrome.runtime.lastError;
+  if (storageError) console.warn('Failed to load settings from chrome.storage.sync:', storageError.message || storageError);
+  applyForm(settings);
+  customRules = Array.isArray(settings.customRules) ? settings.customRules : [];
+  disabledBuiltins = Array.isArray(settings.disabledBuiltins) ? settings.disabledBuiltins : [];
+  renderBuiltinPills();
+  renderCustomPills();
+  loadTrustedKeys();
+  handleAddSiteRequest();
+});
+
+// ─── Save (server, behavior, patterns; sites save on click) ───────────────────
+
+$('saveBtn').addEventListener('click', async () => {
+  const endpointInput = $('apiEndpoint');
   let endpoint = '';
   if (endpointInput.value.trim()) {
     try {
-      endpoint = normalizeApiEndpoint(endpointInput.value);
+      endpoint = normalizeApiEndpoint(endpointInput.value.split('#')[0]);
       endpointInput.value = endpoint;
       endpointInput.classList.remove('error');
     } catch (err) {
@@ -618,70 +612,32 @@ document.getElementById('saveBtn').addEventListener('click', async () => {
       return;
     }
   }
-  const ttl              = parseInt(document.getElementById('ttlSel').value, 10);
-  const enabled          = getCheckedPatterns();
-  const pinPubkey        = document.getElementById('pinPubkeyCb').checked;
-  const autoReplace      = document.getElementById('autoReplaceCb').checked;
-  const statEnabled      = document.getElementById('statEnabledCb').checked;
-  const statSensitivity  = document.getElementById('statSensitivitySel').value;
-
-  // Strip rules with empty patterns before saving
-  const rulesToSave = customRules
-    .filter(r => r.pattern && r.pattern.trim())
-    .filter(r => isValidPattern(r.pattern))
-    .map(r => ({
-      id:            String(r.id || newRuleId()).slice(0, 80),
-      pattern:       r.pattern.trim().slice(0, 512),
-      label:         String(r.label || '').trim().slice(0, 120),
-      enabled:       r.enabled !== false,
-      inputType:     ['div', 'textarea', 'input'].includes(r.inputType) ? r.inputType : 'div',
-      inputSelector: String(r.inputSelector || '').trim().slice(0, 256),
-    }));
-
-  const requiredOrigins = endpoint ? [endpointPermissionOrigin(endpoint)] : [];
-  for (const rule of rulesToSave) {
-    requiredOrigins.push(...customRuleInjectionMatches(rule.pattern));
-  }
-
   try {
-    const granted = await requestOrigins(requiredOrigins);
-    if (!granted) {
+    if (!(await requestOrigins(endpoint ? [endpointPermissionOrigin(endpoint)] : []))) {
       showSaveStatus('Permission denied', true);
       return;
     }
+    await storageSet({
+      apiEndpoint: endpoint,
+      ttl: getTtl(),
+      enabledPatterns: getCheckedPatterns(),
+      pinPubkey: $('pinPubkeyCb').checked,
+      autoReplace: $('autoReplaceCb').checked,
+      statEnabled: $('statEnabledCb').checked,
+      statSensitivity: $('statSensitivitySel').value,
+    });
+    renderKeyBadge();
+    showSaveStatus('✓ Saved');
   } catch (err) {
-    showSaveStatus(err.message || 'Permission request failed', true);
-    return;
+    showSaveStatus(err.message || 'Failed to save settings', true);
   }
-
-  chrome.storage.sync.set(
-    { apiEndpoint: endpoint, ttl, enabledPatterns: enabled, customRules: rulesToSave, pinPubkey, autoReplace, statEnabled, statSensitivity },
-    async () => {
-      if (chrome.runtime.lastError) {
-        showSaveStatus(chrome.runtime.lastError.message || 'Failed to save settings', true);
-        return;
-      }
-      const refreshed = await sendMessage({ action: 'refreshContentScripts' }).catch(() => null);
-      if (refreshed?.success === false) {
-        showSaveStatus(`Saved, but custom sites are inactive: ${refreshed.error}`, true);
-        return;
-      }
-      showSaveStatus('✓ Saved');
-    },
-  );
 });
 
-// ─── Reset ────────────────────────────────────────────────────────────────────
+// ─── Reset (the form only; sites keep their own state) ────────────────────────
 
-document.getElementById('resetBtn').addEventListener('click', () => {
-  document.getElementById('apiEndpoint').value  = '';
-  document.getElementById('ttlSel').value       = String(DEFAULTS.ttl);
-  document.getElementById('pinPubkeyCb').checked   = DEFAULTS.pinPubkey;
-  document.getElementById('autoReplaceCb').checked  = DEFAULTS.autoReplace;
-  document.getElementById('statEnabledCb').checked   = DEFAULTS.statEnabled;
-  document.getElementById('statSensitivitySel').value = DEFAULTS.statSensitivity;
-  setCheckedPatterns(DEFAULTS.enabledPatterns);
-  customRules = [];
-  renderCustomRules();
+$('resetBtn').addEventListener('click', () => {
+  applyForm({ ...DEFAULTS, apiEndpoint: '' });
   hideTofuPanel();
+  renderKeyBadge();
+  showSaveStatus('Defaults restored — press Save settings to keep them');
 });

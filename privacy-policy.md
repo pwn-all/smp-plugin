@@ -74,6 +74,8 @@ The extension communicates **only** with the SecNote server URL entered by the u
 |---|---|
 | `storage` | Save user settings via `chrome.storage.sync` |
 | `scripting` | Inject content scripts into user-configured custom sites |
+| `contextMenus` | Show **Protect messages on this site (SMP)** when the user right-clicks a text field |
+| `activeTab` | After that click only: start protecting the current tab without a reload and show a short confirmation in it |
 | `optional_host_permissions` (all https, localhost) | Allow the user to add custom messaging sites at runtime |
 
 Built-in content scripts run only on the explicitly listed messaging platforms (Slack, Discord, Telegram Web, Teams, WhatsApp Web, Gmail, Google Chat, LinkedIn messaging, Proton Mail, Outlook Web App).

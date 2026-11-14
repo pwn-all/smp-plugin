@@ -47,6 +47,22 @@ const BUILTIN_CONTENT_SCRIPT_MATCHES = [
   'https://*/*/owa/*',
 ];
 
+// Built-in sites the user can switch off in Settings; ids and matching mirror bridge.js PLATFORM_RULES.
+const BUILTIN_SITES = [
+  { id: 'slack', host: /^app\.slack\.com$/ },
+  { id: 'discord', host: /^discord\.com$/ },
+  { id: 'telegram', host: /^web\.telegram\.org$/ },
+  { id: 'teams', host: /^teams\.live\.com$/ },
+  { id: 'whatsapp', host: /^web\.whatsapp\.com$/ },
+  { id: 'gchat', host: /^chat\.google\.com$/ },
+  { id: 'linkedin', host: /^www\.linkedin\.com$/ },
+  { id: 'gmail', host: /^mail\.google\.com$/ },
+  { id: 'proton', host: /^mail\.proton\.me$/ },
+  { id: 'owa', path: /\/owa\// },
+];
+const BUILTIN_SITE_IDS = BUILTIN_SITES.map(site => site.id);
+const ADD_SITE_MENU_ID = 'smp-add-site';
+
 const ALL_PATTERN_IDS = [
   'private_key',
   'gcp_service_account',
@@ -102,6 +118,7 @@ const DEFAULTS = {
   autoReplace: false,
   statEnabled: true,
   statSensitivity: 'medium',
+  disabledBuiltins: [],
 };
 
 async function sha256(...parts) {
@@ -506,6 +523,9 @@ function sanitizeSettings(raw) {
     autoReplace: raw.autoReplace === true,
     statEnabled: raw.statEnabled !== false,
     statSensitivity,
+    disabledBuiltins: Array.isArray(raw.disabledBuiltins)
+      ? BUILTIN_SITE_IDS.filter(id => raw.disabledBuiltins.includes(id))
+      : [],
   };
 }
 
@@ -871,6 +891,21 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
 
+  if (msg?.action === 'addCustomSite') {
+    (async () => {
+      try {
+        const url = new URL(`https://${msg.host}/`);
+        if (builtinSiteFor(url) || !customRuleInjectionMatches(customRuleForHost(url.hostname).pattern).length) throw new Error('not a custom site');
+        await addCustomSite(url.hostname, Number.isInteger(msg.tabId) ? msg.tabId : null);
+        if (Number.isInteger(msg.tabId)) showPageToast(msg.tabId, `SMP now protects messages on ${url.hostname}.`);
+        sendResponse({ success: true });
+      } catch (err) {
+        sendResponse({ success: false, error: err.message });
+      }
+    })();
+    return true;
+  }
+
   if (msg?.action === 'refreshContentScripts') {
     (async () => {
       try {
@@ -886,8 +921,133 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   return false;
 });
 
+// ─── Right-click "Protect messages on this site" ─────────────────────────────
+
+function builtinSiteFor(url) {
+  return BUILTIN_SITES.find(site => (!site.host || site.host.test(url.hostname)) && (!site.path || site.path.test(url.pathname))) || null;
+}
+
+// The page the clicked field lives in: a frame from another site counts as that site; an editor
+// frame without a URL of its own (about:blank, Proton's body) belongs to its page.
+function menuClickSiteUrl(info) {
+  for (const raw of [info?.frameUrl, info?.pageUrl]) {
+    try {
+      const url = new URL(raw);
+      if (url.protocol === 'https:' || url.protocol === 'http:') return url;
+    } catch {}
+  }
+  return null;
+}
+
+function customRuleForHost(host) {
+  return { pattern: `*://${host}/**`, label: host, enabled: true, inputType: 'div', inputSelector: '' };
+}
+
+// Adds (or re-enables) the custom rule for a host and starts guarding the open tab without a reload.
+async function addCustomSite(host, tabId) {
+  const { customRules = [] } = await storageGet({ customRules: [] });
+  const rule = customRuleForHost(host);
+  const existing = customRules.find(r => r?.pattern === rule.pattern);
+  const next = existing
+    ? customRules.map(r => (r === existing ? { ...r, enabled: true } : r))
+    : [...customRules, { id: `rule_${toB64u(crypto.getRandomValues(new Uint8Array(6)))}`, ...rule }];
+  await storageSet({ customRules: next });
+  await refreshCustomContentScripts();
+  if (Number.isInteger(tabId)) await injectGuardNow(tabId);
+}
+
+// Frames that already run the guard (the rule was only switched off) are skipped; a frame of another
+// site gets it too but stays idle there, as no rule matches.
+async function injectGuardNow(tabId) {
+  if (!chrome.scripting?.executeScript) return;
+  const probes = await chrome.scripting.executeScript({
+    target: { tabId, allFrames: true }, func: () => !!globalThis.SecNoteSecretDetector,
+  }).catch(() => []);
+  const frameIds = probes.filter(r => r.result === false).map(r => r.frameId);
+  if (!frameIds.length) return;
+  const target = { tabId, frameIds };
+  await chrome.scripting.executeScript({ target, files: ['interceptor.js'], world: 'MAIN' }).catch(() => {});
+  await chrome.scripting.insertCSS({ target, files: ['content.css'] }).catch(() => {});
+  await chrome.scripting.executeScript({ target, files: ['dist/secretDetector.js', 'bridge.js'] }).catch(() => {});
+}
+
+function showPageToast(tabId, text) {
+  if (!Number.isInteger(tabId) || !chrome.scripting?.executeScript) return Promise.resolve();
+  return chrome.scripting.executeScript({
+    target: { tabId },
+    args: [text],
+    func: message => {
+      document.getElementById('smp-toast-host')?.remove();
+      const host = document.createElement('div');
+      host.id = 'smp-toast-host';
+      const root = host.attachShadow({ mode: 'closed' });
+      const box = document.createElement('div');
+      box.setAttribute('role', 'status');
+      box.textContent = message;
+      box.style.cssText = 'position:fixed;z-index:2147483647;right:16px;bottom:16px;max-width:360px;padding:12px 16px;' +
+        'border-radius:12px;background:#1d2433;color:#f5f7fb;font:500 14px/1.4 system-ui,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.25)';
+      root.append(box);
+      document.documentElement.append(host);
+      setTimeout(() => host.remove(), 4500);
+    },
+  }).catch(() => {});
+}
+
+function permissionsContainsAll(origins) {
+  return new Promise(resolve => chrome.permissions.contains({ origins }, granted => resolve(granted === true && !chrome.runtime.lastError)));
+}
+
+// chrome.permissions.request needs the click's user gesture, so it is the first call made. Where a
+// service worker cannot ask (no gesture), Settings asks instead.
+function addSiteFromContextMenu(info, tab) {
+  const url = menuClickSiteUrl(info);
+  const tabId = tab?.id;
+  if (!url) return showPageToast(tabId, 'SMP works on HTTPS sites only.');
+  const builtin = builtinSiteFor(url);
+  if (builtin) {
+    return (async () => {
+      const { disabledBuiltins = [] } = await storageGet({ disabledBuiltins: [] });
+      if (disabledBuiltins.includes(builtin.id)) {
+        await storageSet({ disabledBuiltins: disabledBuiltins.filter(id => id !== builtin.id) });
+        return showPageToast(tabId, `SMP is on again for ${url.hostname}.`);
+      }
+      return showPageToast(tabId, `SMP already protects ${url.hostname}.`);
+    })();
+  }
+  const host = url.hostname;
+  const origins = customRuleInjectionMatches(customRuleForHost(host).pattern);
+  if (!origins.length) return showPageToast(tabId, 'SMP works on HTTPS sites only.');
+  const added = () => addCustomSite(host, tabId).then(() => showPageToast(tabId, `SMP now protects messages on ${host}.`));
+  const askInSettings = () => chrome.tabs.create({ url: chrome.runtime.getURL(`options.html#add-site=${encodeURIComponent(host)}&tab=${tabId ?? ''}`) });
+  let request;
+  try {
+    request = new Promise((resolve, reject) => chrome.permissions.request({ origins }, granted => {
+      const err = chrome.runtime.lastError;
+      if (err) reject(new Error(err.message)); else resolve(granted === true);
+    }));
+  } catch (err) {
+    request = Promise.reject(err);
+  }
+  return request.then(
+    granted => (granted ? added() : showPageToast(tabId, `SMP was not allowed on ${host}.`)),
+    async () => ((await permissionsContainsAll(origins)) ? added() : askInSettings()),
+  );
+}
+
+function createContextMenu() {
+  if (!chrome.contextMenus?.create) return;
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({ id: ADD_SITE_MENU_ID, title: 'Protect messages on this site (SMP)', contexts: ['editable'] });
+  });
+}
+
+chrome.contextMenus?.onClicked.addListener((info, tab) => {
+  if (info.menuItemId === ADD_SITE_MENU_ID) addSiteFromContextMenu(info, tab).catch(() => {});
+});
+
 chrome.runtime.onInstalled.addListener(() => {
   refreshCustomContentScripts().catch(() => {});
+  createContextMenu();
 });
 
 chrome.runtime.onStartup.addListener(() => {

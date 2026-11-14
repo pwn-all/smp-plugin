@@ -37,6 +37,8 @@ const editorsJs = buildSync({
   define: { 'process.env.NODE_ENV': '"production"' }, logLevel: 'error',
 }).outputFiles[0].text;
 
+// Added by the right-click menu in the options test; granted up front like the custom hosts.
+const ADDED_HOST = 'chat.added.test';
 let server, context, extensionDir, sw;
 const sent = []; // { host, path, body }
 
@@ -145,7 +147,7 @@ test.before(async () => {
   // Custom sites need a granted host permission; a test cannot click Chrome's permission prompt,
   // so the copy declares the test hosts up front. Everything else is the shipped extension.
   const manifest = JSON.parse(readFileSync(join(extensionDir, 'manifest.json'), 'utf8'));
-  manifest.host_permissions = [...CUSTOM_HOSTS.map(h => `https://${h}/*`), 'https://127.0.0.1/*'];
+  manifest.host_permissions = [...CUSTOM_HOSTS.map(h => `https://${h}/*`), `https://${ADDED_HOST}/*`, 'https://127.0.0.1/*'];
   writeFileSync(join(extensionDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
 
   context = await chromium.launchPersistentContext('', {
@@ -546,14 +548,12 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
   }
 });
 
-(only({ name: 'options' }) ? test : test.skip)('options page: test connection, trust the new server key, add a site, save', async () => {
-  await sw.evaluate(async endpoint => {
-    await chrome.storage.sync.set({ trustedApiKeys: {}, apiEndpoint: '' });
-    return endpoint;
-  }, server.endpoint);
+(only({ name: 'options' }) ? test : test.skip)('options page: test connection, trust the key, lifetime and pin, save', async () => {
+  await sw.evaluate(() => chrome.storage.sync.set({ trustedApiKeys: {}, apiEndpoint: '' }));
   const page = await context.newPage();
   try {
     await page.goto(new URL('options.html', sw.url()).href);
+    assert.equal(await page.getAttribute('#keyBadge', 'data-state'), 'none');
     await page.fill('#apiEndpoint', `${server.endpoint}#${server.pubkey}`);
     await page.click('#testBtn');
     await page.waitForFunction(() => /ok|err/.test(document.getElementById('testResult').className), null, { timeout: 15000 });
@@ -562,22 +562,127 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
     assert.match(result, /PoW Argon2id \d+ bits × \d+/, result);
     assert.equal(await page.textContent('#tofuFullKey'), server.pubkey);
     assert.equal(await page.isVisible('#tofuMismatch'), false);
+    assert.equal(await page.getAttribute('#keyBadge', 'data-state'), 'untrusted');
     await page.click('#tofuTrustBtn');
     await page.waitForFunction(() => document.getElementById('testResult').textContent.includes('Server trusted'));
-    // A changed rule list makes Save refresh the custom scripts twice at once (storage.onChanged
-    // and the options page's message); that used to fail with "Duplicate script ID".
-    await page.click('#addRuleBtn');
-    await page.locator('#rulesList .rule-pattern').last().fill(`*://${CUSTOM_HOSTS[0]}/**`);
+    // The (!) next to the server shows the trusted key.
+    assert.equal(await page.getAttribute('#keyBadge', 'data-state'), 'trusted');
+    await page.click('#keyBadge');
+    assert.equal(await page.textContent('#keyPopKey'), server.pubkey);
+    await page.keyboard.press('Escape');
+    // (?) explains the lifetime; the 12h/24h switch sits under the server.
+    await page.click('#ttlHelpBtn');
+    assert.ok(await page.isVisible('#ttlHelp'));
+    await page.keyboard.press('Escape');
+    await page.click('label[for=ttl12]');
+    await page.click('#pinPubkeyCb');
     await page.click('#saveBtn');
     await page.waitForFunction(() => document.getElementById('saveMsg').classList.contains('visible'));
     assert.equal(await page.textContent('#saveMsg'), '✓ Saved');
-    const stored = await sw.evaluate(() => chrome.storage.sync.get(['apiEndpoint', 'trustedApiKeys']));
+    const stored = await sw.evaluate(() => chrome.storage.sync.get(['apiEndpoint', 'trustedApiKeys', 'ttl', 'pinPubkey', 'customRules']));
     assert.equal(stored.apiEndpoint, server.endpoint);
     assert.equal(stored.trustedApiKeys[server.endpoint], server.pubkey);
+    assert.equal(stored.ttl, 43200);
+    assert.equal(stored.pinPubkey, false);
+    assert.equal(stored.customRules.length, PAGES.filter(s => s.custom).length, 'Save must leave the sites alone');
+  } finally {
+    await sw.evaluate(() => chrome.storage.sync.set({ ttl: 86400, pinPubkey: true }));
+    await page.close();
+  }
+});
+
+(only({ name: 'options' }) ? test : test.skip)('options page: a built-in site switched off is not guarded in an open tab, and on again is', async () => {
+  const slack = SERVICES.find(s => s.name.startsWith('Slack'));
+  const opt = await context.newPage();
+  const { page } = await openService(slack);
+  try {
+    await opt.goto(new URL('options.html', sw.url()).href);
+    const pill = opt.locator('#builtinPills [data-site=slack]');
+    await pill.click();
+    await opt.waitForFunction(() => document.querySelector('[data-site=slack]').getAttribute('aria-pressed') === 'false');
+    assert.deepEqual((await sw.evaluate(() => chrome.storage.sync.get('disabledBuiltins'))).disabledBuiltins, ['slack']);
+    await page.waitForTimeout(300);
+    let before = sent.length;
+    await typeMessage(page, slack, LINES.slice(0, 2));
+    await page.keyboard.press('Enter');
+    const raw = await waitForSent(before, 'app.slack.com', 5000);
+    assert.equal(await page.locator('#secnote-guard-host').count(), 0, 'switched off, yet the dialog opened');
+    assert.equal(raw.length, 1, 'switched off: the app sends as it would without SMP');
+
+    await pill.click();
+    await opt.waitForFunction(() => document.querySelector('[data-site=slack]').getAttribute('aria-pressed') === 'true');
+    assert.deepEqual((await sw.evaluate(() => chrome.storage.sync.get('disabledBuiltins'))).disabledBuiltins, []);
+    await page.waitForTimeout(300);
+    before = sent.length;
+    await typeMessage(page, slack, LINES.slice(0, 2));
+    await page.keyboard.press('Enter');
+    await page.locator('#secureBtn').waitFor({ timeout: 5000 });
+    assert.equal(sentSince(before, 'app.slack.com').length, 0);
+  } finally {
+    await sw.evaluate(() => chrome.storage.sync.set({ disabledBuiltins: [] }));
+    await page.close();
+    await opt.close();
+  }
+});
+
+(only({ name: 'options' }) ? test : test.skip)('right-click "Protect messages on this site" guards it at once; Settings switches it off and removes it', async () => {
+  const host = ADDED_HOST;
+  const posted = [];
+  const page = await context.newPage();
+  await page.route(`https://${host}/**`, route => {
+    if (route.request().method() === 'POST') { posted.push(route.request().postData()); return route.fulfill({ body: '{}' }); }
+    return route.fulfill({ contentType: 'text/html', body: `<!doctype html><meta charset="utf-8"><textarea id="msg" aria-label="Message"></textarea>
+      <script>msg.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.defaultPrevented) {
+        e.preventDefault(); fetch('/api/send', { method: 'POST', body: msg.value }); msg.value = ''; } });</script>` });
+  });
+  const opt = await context.newPage();
+  try {
+    await page.goto(`https://${host}/room/1`);
+    await opt.goto(new URL('options.html', sw.url()).href);
+    assert.equal(await opt.locator('#customPills [data-rule]').count(), PAGES.filter(s => s.custom).length);
+
+    // What the menu click hands the service worker. A worker has no user gesture for
+    // chrome.permissions.request here; the host's access is already granted, so it goes on.
+    await sw.evaluate(async ({ host, menuId }) => {
+      const [tab] = await chrome.tabs.query({ url: `https://${host}/*` });
+      await addSiteFromContextMenu({ menuItemId: menuId, frameId: 0, editable: true, pageUrl: `https://${host}/room/1` }, tab);
+    }, { host, menuId: 'smp-add-site' });
+    const { customRules } = await sw.evaluate(() => chrome.storage.sync.get('customRules'));
+    const rule = customRules.find(r => r.pattern === `*://${host}/**`);
+    assert.ok(rule && rule.enabled && rule.inputSelector === '', JSON.stringify(customRules));
+    assert.deepEqual((await sw.evaluate(() => chrome.scripting.getRegisteredContentScripts())).map(s => s.id).sort(),
+      ['secnote-custom-bridge', 'secnote-custom-interceptor']);
+    assert.match(await page.evaluate(() => document.getElementById('smp-toast-host') ? 'toast' : ''), /toast/);
+
+    // Guarded without a reload.
+    await page.click('#msg');
+    await page.keyboard.type(LINES[1], { delay: 0 });
+    await page.keyboard.press('Enter');
+    await page.locator('#secureBtn').click({ timeout: 5000 });
+    for (let i = 0; i < 300 && !posted.length; i++) await page.waitForTimeout(100);
+    assert.equal(posted.length, 1);
+    assert.ok(!posted[0].includes(SECRETS.password) && LINK_RE.test(posted[0]), posted[0]);
+
+    // The new site shows up in open Settings; a click switches it off, the bin removes it.
+    const group = opt.locator(`#customPills [data-rule="${rule.id}"]`);
+    await group.waitFor();
+    assert.equal(await group.locator('.pill-main').textContent(), host);
+    await group.locator('.pill-main').click();
+    await opt.waitForFunction(id => document.querySelector(`[data-rule="${id}"] .pill-main`).getAttribute('aria-pressed') === 'false', rule.id);
+    // Saving the list refreshes the scripts from storage.onChanged and the page's message at once;
+    // that used to fail with "Duplicate script ID".
+    assert.doesNotMatch(await opt.textContent('#saveMsg'), /inactive/);
+    assert.equal((await sw.evaluate(() => chrome.storage.sync.get('customRules'))).customRules.find(r => r.id === rule.id).enabled, false);
+    await group.locator('.pill-del').click();
+    assert.ok(await opt.isVisible('#confirmDlg'));
+    await opt.click('#confirmOkBtn');
+    await opt.waitForFunction(id => !document.querySelector(`[data-rule="${id}"]`), rule.id);
+    assert.ok(!(await sw.evaluate(() => chrome.storage.sync.get('customRules'))).customRules.some(r => r.id === rule.id));
     assert.deepEqual((await sw.evaluate(() => chrome.scripting.getRegisteredContentScripts())).map(s => s.id).sort(),
       ['secnote-custom-bridge', 'secnote-custom-interceptor']);
   } finally {
     await page.close();
+    await opt.close();
   }
 });
 

@@ -52,28 +52,28 @@ function maskValue(v) {
 // Custom sites are added via Settings → Custom Sites.
 const PLATFORM_RULES = [
   // ── Supported messaging platforms — Enter sends ──────────────────────────
-  { testHost: /^app\.slack\.com$/,              sendMode: 'enter', _builtin: true }, // app.slack.com
-  { testHost: /^discord\.com$/, testPath: /^\/(channels\/|@me)/, sendMode: 'enter', _builtin: true }, // channels + DMs only
-  { testHost: /^teams\.live\.com$/,             sendMode: 'enter', _builtin: true }, // teams.live.com/v2/
-  { testHost: /^web\.telegram\.org$/,           sendMode: 'enter', _builtin: true }, // web.telegram.org
-  { testHost: /^web\.whatsapp\.com$/,           sendMode: 'enter', _builtin: true }, // web.whatsapp.com
+  { id: 'slack', testHost: /^app\.slack\.com$/,              sendMode: 'enter', _builtin: true }, // app.slack.com
+  { id: 'discord', testHost: /^discord\.com$/, testPath: /^\/(channels\/|@me)/, sendMode: 'enter', _builtin: true }, // channels + DMs only
+  { id: 'teams', testHost: /^teams\.live\.com$/,             sendMode: 'enter', _builtin: true }, // teams.live.com/v2/
+  { id: 'telegram', testHost: /^web\.telegram\.org$/,           sendMode: 'enter', _builtin: true }, // web.telegram.org
+  { id: 'whatsapp', testHost: /^web\.whatsapp\.com$/,           sendMode: 'enter', _builtin: true }, // web.whatsapp.com
   // Enter sends, Shift+Enter is a newline; 'auto' also counts Ctrl/Cmd+Enter as a send. Also the
   // Chat frames inside Gmail, which load from chat.google.com.
-  { testHost: /^chat\.google\.com$/,           sendMode: 'auto',  _builtin: true }, // chat.google.com
+  { id: 'gchat', testHost: /^chat\.google\.com$/,           sendMode: 'auto',  _builtin: true }, // chat.google.com
   // LinkedIn messaging only (thread page and chat bubbles), not posts or comments. Its send mode
   // is an account setting (default: Enter is a newline, Send sends) not reliably in the DOM, so
   // 'auto' treats Enter as a send: a newline after a secret opens the dialog, which secures the
   // text in place and leaves the send to the user. Guessing "newline" would leak.
-  { testHost: /^www\.linkedin\.com$/, inputSelector: '.msg-form__contenteditable', sendMode: 'auto', _builtin: true },
+  { id: 'linkedin', testHost: /^www\.linkedin\.com$/, inputSelector: '.msg-form__contenteditable', sendMode: 'auto', _builtin: true },
 
   // ── OWA / Exchange — Ctrl/Cmd+Enter sends ────────────────────────────────
-  { testPath: /\/owa\//,                        sendMode: 'ctrl',  _builtin: true }, // */owa/* (Outlook Web App)
+  { id: 'owa', testPath: /\/owa\//,                        sendMode: 'ctrl',  _builtin: true }, // */owa/* (Outlook Web App)
 
   // ── Gmail — 'auto': the compose window has a Subject field, so Ctrl/Cmd+Enter or Send sends
   // the mail; any other editor there (Google Chat) sends on Enter.
-  { testHost: /^mail\.google\.com$/,           sendMode: 'auto',  _builtin: true }, // mail.google.com
+  { id: 'gmail', testHost: /^mail\.google\.com$/,           sendMode: 'auto',  _builtin: true }, // mail.google.com
   // Proton Mail: RoosterJS in a sandboxed about:blank iframe next to the Subject field.
-  { testHost: /^mail\.proton\.me$/,            sendMode: 'auto',  _builtin: true }, // mail.proton.me
+  { id: 'proton', testHost: /^mail\.proton\.me$/,            sendMode: 'auto',  _builtin: true }, // mail.proton.me
 ];
 
 function matchUrlPattern(pattern, url) {
@@ -133,7 +133,8 @@ function getActivePlatformRule() {
   for (const rule of PLATFORM_RULES) {
     const hostHit = !rule.testHost || rule.testHost.test(host);
     const pathHit = !rule.testPath || rule.testPath.test(path);
-    if (hostHit && pathHit) return rule;
+    // A built-in site switched off in Settings is not guarded at all (no custom rule either).
+    if (hostHit && pathHit) return settings?.disabledBuiltins?.includes(rule.id) ? null : rule;
   }
 
   const custom = settings?.customRules;
@@ -637,7 +638,7 @@ function composerEditorWithSecrets(editor, button) {
 function updateDiscordEditorSensitivity(editor) {
   const el = resolveEditorElement(editor);
   if (!isGuardedChatEditor(el)) return;
-  const sensitive = getEditorSecrets(el).length > 0;
+  const sensitive = isActiveSite() && getEditorSecrets(el).length > 0;
   el.dataset.secnoteSensitive = sensitive ? '1' : '0';
 }
 
@@ -710,6 +711,10 @@ function safeSend(msg) {
 
 async function loadSettings() {
   settings = await safeSend({ action: 'getSettings' }).catch(() => null);
+  // Switched off in Settings: drop the flags that make interceptor.js hold a send back.
+  if (!isActiveSite()) {
+    document.querySelectorAll('[data-secnote-sensitive="1"]').forEach(el => { el.dataset.secnoteSensitive = '0'; });
+  }
   // Track already-focused editor once custom rules are available
   const editor = resolveEditorElement(deepActiveElement()) ||
     pickBestEditor(document.querySelectorAll(getActiveEditorQuery()));
@@ -718,6 +723,8 @@ async function loadSettings() {
   }
 }
 loadSettings();
+// Sites switched on or off in Settings take effect in open tabs without a reload.
+chrome.storage?.onChanged?.addListener((_, area) => { if (area === 'sync') loadSettings(); });
 
 // ─── Re-trigger send after text replacement ───────────────────────────────────
 
@@ -1814,7 +1821,7 @@ window.addEventListener('keydown', handleSendKeydown, true);
 document.addEventListener('keydown', handleSendKeydown, true);
 
 function handlePageGuardSend(e) {
-  if (scanInProgress) return;
+  if (scanInProgress || !isActiveSite()) return;
   const editor = resolveEventEditor(e);
   if (!editor) return;
   // Prefer secrets forwarded by interceptor.js (MAIN world) via event detail — this works

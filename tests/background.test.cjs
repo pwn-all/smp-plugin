@@ -110,6 +110,20 @@ test('endpoint, custom-site and settings normalisation', () => {
   assert.equal(s.customRules.length, 1);
   assert.equal(s.customRules[0].inputType, 'div');
 
+  assert.deepEqual([...bg.sanitizeSettings({ disabledBuiltins: ['slack', 'nope', 'owa'] }).disabledBuiltins], ['slack', 'owa']);
+  assert.deepEqual([...bg.sanitizeSettings({}).disabledBuiltins], []);
+
+  // Right-click "Protect messages on this site": the clicked field's own site, built-ins recognised.
+  const site = info => bg.menuClickSiteUrl(info)?.href ?? null;
+  assert.equal(site({ pageUrl: 'https://chat.example.com/room/1' }), 'https://chat.example.com/room/1');
+  assert.equal(site({ pageUrl: 'https://app.example.com/', frameUrl: 'https://widget.example.net/embed' }), 'https://widget.example.net/embed');
+  assert.equal(site({ pageUrl: 'https://mail.proton.me/u/0/inbox', frameUrl: 'about:blank' }), 'https://mail.proton.me/u/0/inbox');
+  assert.equal(site({ pageUrl: 'chrome://settings/' }), null);
+  assert.equal(bg.builtinSiteFor(new URL('https://mail.google.com/mail/u/0/')).id, 'gmail');
+  assert.equal(bg.builtinSiteFor(new URL('https://mail.contoso.com/owa/#path=/mail')).id, 'owa');
+  assert.equal(bg.builtinSiteFor(new URL('https://chat.example.com/')), null);
+  assert.equal(bg.customRuleForHost('chat.example.com').pattern, '*://chat.example.com/**');
+
   assert.equal(bg.selectEffectiveTtl(86400, { ttls: [43200] }), 43200);
   assert.equal(bg.selectEffectiveTtl(43200, { ttls: [43200, 86400] }), 43200);
   assert.equal(bg.buildShareUrl('https://n.example', 'A'.repeat(22), 'K'.repeat(43), 'P'.repeat(43), false),

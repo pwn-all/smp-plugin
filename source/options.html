@@ -3,399 +3,392 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SMP - Secure Messages Plugin — Settings</title>
+  <meta name="color-scheme" content="light dark">
+  <title>SMP Settings</title>
   <style>
-    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      color-scheme: light dark;
+      --bg:        light-dark(#f5f6fa, #0e1117);
+      --surface:   light-dark(#ffffff, #161a22);
+      --surface-2: light-dark(#f0f2f7, #1d222c);
+      --border:    light-dark(#e1e4ec, #2a303c);
+      --border-strong: light-dark(#c9cedb, #3b4352);
+      --text:      light-dark(#151a26, #e9ecf3);
+      --muted:     light-dark(#566074, #9ba4b6);
+      --accent:    light-dark(#2d5bf0, #86a6ff);
+      --on-accent: light-dark(#ffffff, #0b1020);
+      --accent-soft: color-mix(in oklab, var(--accent) 12%, transparent);
+      --ok:        light-dark(#0f7a43, #62d398);
+      --warn:      light-dark(#9a5400, #f3b660);
+      --danger:    light-dark(#c0262d, #ff8b8b);
+      --radius: 16px;
+      --radius-sm: 10px;
+      --shadow: 0 1px 2px rgb(0 0 0 / .04), 0 4px 16px rgb(0 0 0 / .06);
+      --ring: 0 0 0 3px color-mix(in oklab, var(--accent) 45%, transparent);
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html { background: var(--bg); }
     body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      font-size: 14px;
-      background: #131727;
-      color: #e2e8f0;
-      min-height: 100vh;
-      padding: 32px 16px;
+      margin: 0; color: var(--text); background: var(--bg);
+      font: 400 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      -webkit-font-smoothing: antialiased;
     }
-    a { color: #8ab0ff; }
+    a { color: var(--accent); text-underline-offset: 2px; }
+    h1, h2, h3, p { margin: 0; }
+    code, .mono { font-family: ui-monospace, "SF Mono", "Cascadia Code", Menlo, monospace; font-size: 12.5px; }
+    :focus-visible { outline: none; box-shadow: var(--ring); }
 
-    .container { max-width: 620px; margin: 0 auto; }
+    .page { max-width: 760px; margin: 0 auto; padding: 32px 16px 24px; display: grid; gap: 16px; }
 
-    .page-header {
-      display: flex; align-items: center; gap: 12px;
-      margin-bottom: 32px;
-    }
-    .page-icon { font-size: 32px; }
-    .page-title { font-size: 22px; font-weight: 700; color: #f8fafc; }
-    .page-subtitle { font-size: 13px; color: #64748b; margin-top: 2px; }
+    .brand { display: flex; align-items: center; gap: 14px; margin-bottom: 8px; }
+    .brand img { width: 40px; height: 40px; border-radius: 10px; }
+    .brand h1 { font-size: 22px; font-weight: 650; letter-spacing: -.01em; }
+    .brand p { color: var(--muted); font-size: 13px; }
 
     .card {
-      background: #1e2235;
-      border: 1px solid #2e3555;
-      border-radius: 12px;
-      padding: 22px 24px;
-      margin-bottom: 20px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 20px 22px; box-shadow: var(--shadow); display: grid; gap: 16px;
     }
-    .card-title {
-      font-size: 13px; font-weight: 600; text-transform: uppercase;
-      letter-spacing: .6px; color: #64748b; margin-bottom: 16px;
-    }
+    .card h2 { font-size: 15px; font-weight: 650; }
+    .card-head { display: grid; gap: 4px; }
+    .hint { color: var(--muted); font-size: 13px; }
 
-    .field { margin-bottom: 16px; }
-    .field:last-child { margin-bottom: 0; }
-    .field label {
-      display: block; font-size: 13px; font-weight: 500;
-      color: #c4cbdf; margin-bottom: 6px;
+    /* ── Fields ─────────────────────────────────────────────── */
+    .field { display: grid; gap: 8px; }
+    .field > label, .setting-label { font-weight: 550; font-size: 14px; }
+    .input-row { display: flex; gap: 8px; align-items: stretch; flex-wrap: wrap; }
+    .input-wrap { position: relative; flex: 1 1 280px; display: flex; }
+    input[type=url], input[type=text], select {
+      width: 100%; min-height: 40px; padding: 8px 12px; border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong); background: var(--surface); color: var(--text);
+      font: inherit; transition: border-color .15s, box-shadow .15s;
     }
-    .field-hint { font-size: 12px; color: #64748b; margin-top: 5px; line-height: 1.5; }
+    .input-wrap input { padding-right: 44px; }
+    input:focus-visible, select:focus-visible { border-color: var(--accent); }
+    input.error { border-color: var(--danger); }
 
-    input[type=text], input[type=url], select {
-      width: 100%; background: #252a42;
-      border: 1px solid #3a4060; border-radius: 8px;
-      color: #e2e8f0; padding: 9px 12px; font-size: 13px;
-      outline: none; transition: border-color .15s;
+    .key-badge {
+      position: absolute; right: 6px; top: 50%; translate: 0 -50%; anchor-name: --key-badge;
+      width: 28px; height: 28px; border-radius: 50%; border: 1.5px solid currentColor;
+      display: grid; place-items: center; font: 700 14px/1 system-ui, sans-serif; cursor: pointer;
+      background: var(--surface); color: var(--muted);
     }
-    input[type=text]:focus, input[type=url]:focus, select:focus {
-      border-color: #4f7ef8;
-    }
-    input.error { border-color: #ef4444; }
+    .key-badge[data-state="trusted"] { color: var(--ok); background: color-mix(in oklab, var(--ok) 10%, var(--surface)); }
+    .key-badge[data-state="untrusted"] { color: var(--warn); background: color-mix(in oklab, var(--warn) 12%, var(--surface)); }
 
-    .toggle-row {
-      display: flex; align-items: flex-start; gap: 10px; cursor: pointer;
-    }
-    .toggle-row input[type=checkbox] { accent-color: #4f7ef8; margin-top: 2px; flex-shrink: 0; }
-    .toggle-label { font-size: 13px; font-weight: 500; color: #c4cbdf; }
-
-    .patterns-grid {
-      display: grid; grid-template-columns: 1fr 1fr;
-      gap: 8px;
-    }
-    .pattern-item {
-      display: flex; align-items: center; gap: 8px;
-      background: #252a42; border: 1px solid #3a4060;
-      border-radius: 8px; padding: 8px 10px; cursor: pointer;
-      transition: border-color .15s;
-    }
-    .pattern-item:hover { border-color: #4a5590; }
-    .pattern-item input[type=checkbox] { accent-color: #4f7ef8; flex-shrink: 0; }
-    .pattern-label { font-size: 12px; color: #c4cbdf; }
-
-    /* ── Custom rules ─────────────────────────────────────────────── */
-    .rules-list { display: flex; flex-direction: column; gap: 8px; }
-    .rule-item {
-      display: grid;
-      /* col1=checkbox  col2=content(fills space)  col3=delete */
-      grid-template-columns: 20px 1fr auto;
-      grid-template-rows: auto auto auto;
-      column-gap: 8px; row-gap: 5px;
-      align-items: center;
-      background: #252a42; border: 1px solid #3a4060;
-      border-radius: 8px; padding: 10px 12px;
-    }
-    /* <label> wrapping the checkbox — spans all rows on the left */
-    .rule-en-label { grid-column: 1; grid-row: 1 / 4; align-self: center; display: flex; }
-    .rule-en { accent-color: #4f7ef8; cursor: pointer; }
-    /* Row 1: URL pattern */
-    .rule-pattern {
-      grid-column: 2; grid-row: 1; width: 100%; min-width: 0;
-      background: transparent; border: none; border-bottom: 1px solid #3a4060;
-      color: #e2e8f0; font-size: 12px; padding: 3px 4px; outline: none;
-      font-family: "SF Mono", "Fira Code", monospace;
-    }
-    .rule-pattern:focus   { border-bottom-color: #4f7ef8; }
-    .rule-pattern.invalid { border-bottom-color: #ef4444; }
-    .rule-del {
-      grid-column: 3; grid-row: 1;
-      background: none; border: none; color: #64748b; cursor: pointer;
-      font-size: 14px; padding: 2px 5px; border-radius: 4px; line-height: 1;
-    }
-    .rule-del:hover { background: #3b1a1a; color: #fca5a5; }
-    /* Row 2: input type + CSS selector */
-    .rule-selectors {
-      grid-column: 2 / 4; grid-row: 2;
-      display: flex; gap: 6px; align-items: center;
-    }
-    .rule-input-type {
-      width: 175px; flex-shrink: 0;
-      background: #1e2235; border: 1px solid #3a4060; border-radius: 5px;
-      color: #94a3b8; font-size: 11px; padding: 4px 6px; outline: none;
-      cursor: pointer;
-    }
-    .rule-input-type:focus { border-color: #4f7ef8; }
-    .rule-selector {
-      flex: 1; min-width: 0;
-      background: transparent; border: none; border-bottom: 1px solid #3a4060;
-      color: #e2e8f0; font-size: 12px; padding: 3px 4px; outline: none;
-      font-family: "SF Mono", "Fira Code", monospace;
-    }
-    .rule-selector::placeholder { color: #3a4060; }
-    .rule-selector:focus { border-bottom-color: #4f7ef8; }
-    /* Row 3: optional label */
-    .rule-label {
-      grid-column: 2 / 4; grid-row: 3; width: 100%;
-      background: transparent; border: none; border-bottom: 1px solid #252a42;
-      color: #64748b; font-size: 11px; padding: 1px 4px; outline: none;
-    }
-    .rule-label::placeholder { color: #3a4060; }
-    .rule-label:focus { border-bottom-color: #4f7ef8; color: #94a3b8; }
-    .rules-empty { font-size: 12px; color: #64748b; padding: 6px 2px; }
-    .builtin-tags { display: flex; flex-wrap: wrap; gap: 6px; }
-    .builtin-tag {
-      background: #1e2a50; color: #8ab0ff; font-size: 11px;
-      padding: 3px 8px; border-radius: 4px; font-family: "SF Mono", "Fira Code", monospace;
-    }
-
-    .test-row { display: flex; gap: 8px; margin-top: 10px; align-items: center; }
-    #testResult {
-      font-size: 12px; padding: 6px 10px; border-radius: 6px;
-      display: none; align-items: baseline; flex-wrap: wrap; gap: 4px; margin-top: 8px;
-    }
-    #testResult.ok      { background: #1a3a2a; color: #4ade80; display: flex; }
-    #testResult.err     { background: #3b1a1a; color: #fca5a5; display: flex; }
-    #testResult.loading { background: #1e2a42; color: #94a3b8; display: flex; }
-    .key-fp {
-      font-family: "SF Mono", "Fira Code", monospace; font-size: 11px; opacity: .8;
-    }
-
-    /* ── TOFU confirmation panel ──────────────────────────────────── */
-    #tofuPanel {
-      display: none; flex-direction: column; gap: 10px;
-      background: #1e2a42; border: 1px solid #3a5090;
-      border-radius: 10px; padding: 14px 16px; margin-top: 10px;
-    }
-    #tofuPanel.visible { display: flex; }
-    .tofu-title { font-size: 13px; font-weight: 600; color: #f8fafc; }
-    .tofu-pubkey {
-      font-family: "SF Mono", "Fira Code", monospace;
-      font-size: 11px; color: #93c5fd;
-      word-break: break-all; line-height: 1.6;
-      background: #131727; border-radius: 6px; padding: 8px 10px;
-      user-select: all;
-    }
-    .tofu-fp {
-      font-size: 11px; color: #64748b;
-    }
-    .tofu-fp span { color: #94a3b8; font-family: "SF Mono", "Fira Code", monospace; }
-    .tofu-mismatch {
-      font-size: 12px; color: #fbbf24;
-      background: #2d1f00; border: 1px solid #7c5c00;
-      border-radius: 6px; padding: 7px 10px; line-height: 1.5;
-    }
-    .tofu-actions { display: flex; gap: 8px; }
-    .btn-trust { background: #166534; color: #bbf7d0; }
-    .btn-trust:hover { opacity: .85; }
-    .btn-dismiss { background: #1e2235; color: #94a3b8; }
-
-    /* ── Pin toggle (inline in test-row) ─────────────────────────── */
-    .pin-toggle {
-      display: flex; align-items: center; gap: 6px;
-      margin-left: auto; white-space: nowrap;
-      font-size: 12px; color: #94a3b8; cursor: pointer;
-    }
-    .pin-toggle input { accent-color: #4f7ef8; cursor: pointer; }
-
-    /* ── Trusted servers table ────────────────────────────────────── */
-    .trusted-table {
-      width: 100%; border-collapse: collapse; font-size: 12px;
-    }
-    .trusted-table th {
-      text-align: left; color: #64748b; font-weight: 500;
-      padding: 4px 8px 8px; border-bottom: 1px solid #2e3555;
-    }
-    .trusted-table td {
-      padding: 8px; border-bottom: 1px solid #252a42; vertical-align: middle;
-    }
-    .trusted-table tr:last-child td { border-bottom: none; }
-    .trusted-col-using { width: 48px; text-align: center; }
-    .trusted-col-pubkey { width: 140px; }
-    .trusted-col-del { width: 36px; text-align: center; }
-    .trusted-using-dot {
-      display: inline-block; width: 8px; height: 8px;
-      border-radius: 50%; background: #4ade80;
-    }
-    .trusted-server { color: #c4cbdf; word-break: break-all; }
-    .trusted-fp {
-      font-family: "SF Mono", "Fira Code", monospace;
-      font-size: 11px; color: #8ab0ff; cursor: default;
-    }
-    .trusted-del {
-      background: none; border: none; color: #64748b; cursor: pointer;
-      font-size: 14px; padding: 2px 5px; border-radius: 4px; line-height: 1;
-    }
-    .trusted-del:hover { background: #3b1a1a; color: #fca5a5; }
-    .trusted-empty { font-size: 12px; color: #64748b; padding: 4px 2px; }
-
-    .actions {
-      display: flex; justify-content: flex-end; gap: 10px; margin-top: 8px;
-    }
+    /* ── Buttons ────────────────────────────────────────────── */
     .btn {
-      border: none; border-radius: 8px; padding: 9px 20px;
-      font-size: 13px; font-weight: 500; cursor: pointer;
-      transition: opacity .15s;
+      min-height: 40px; padding: 0 16px; border-radius: var(--radius-sm); border: 1px solid transparent;
+      font: 550 14px/1 system-ui, sans-serif; cursor: pointer; transition: background .15s, opacity .15s;
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap;
     }
-    .btn:hover { opacity: .85; }
-    .btn:disabled { opacity: .45; cursor: not-allowed; }
-    .btn-secondary { background: #2e3555; color: #94a3b8; }
-    .btn-primary   { background: #4f7ef8; color: #fff; }
+    .btn:disabled { opacity: .5; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); color: var(--on-accent); }
+    .btn-primary:hover:not(:disabled) { background: color-mix(in oklab, var(--accent) 88%, black); }
+    .btn-secondary { background: var(--surface-2); color: var(--text); border-color: var(--border); }
+    .btn-secondary:hover:not(:disabled) { background: color-mix(in oklab, var(--surface-2) 85%, var(--text)); }
+    .btn-ghost { background: transparent; color: var(--muted); }
+    .btn-ghost:hover { color: var(--text); background: var(--surface-2); }
+    .btn-danger { background: var(--danger); color: light-dark(#fff, #1a0b0b); }
+    .btn-sm { min-height: 32px; padding: 0 12px; font-size: 13px; }
 
-    #saveMsg {
-      font-size: 13px; color: #4ade80;
-      opacity: 0; transition: opacity .4s;
-      display: flex; align-items: center; gap: 5px;
+    /* ── Status lines ───────────────────────────────────────── */
+    #testResult:empty { display: none; }
+    #testResult {
+      padding: 10px 12px; border-radius: var(--radius-sm); font-size: 13px;
+      background: var(--surface-2); color: var(--muted); overflow-wrap: anywhere;
     }
+    #testResult.ok  { color: var(--ok);     background: color-mix(in oklab, var(--ok) 10%, var(--surface)); }
+    #testResult.err { color: var(--danger); background: color-mix(in oklab, var(--danger) 10%, var(--surface)); }
+    #testResult .key-fp { margin-left: 6px; font-family: ui-monospace, monospace; }
+
+    #tofuPanel { display: none; border: 1px solid color-mix(in oklab, var(--warn) 45%, var(--border));
+      background: color-mix(in oklab, var(--warn) 8%, var(--surface)); border-radius: var(--radius-sm); padding: 14px; gap: 10px; }
+    #tofuPanel.visible { display: grid; }
+    .tofu-title { font-weight: 650; }
+    .tofu-pubkey { word-break: break-all; padding: 8px 10px; border-radius: 8px; background: var(--surface); border: 1px solid var(--border); }
+    .tofu-mismatch { color: var(--danger); font-size: 13px; }
+    .tofu-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+    /* ── Setting rows ───────────────────────────────────────── */
+    .setting { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+      padding-top: 16px; border-top: 1px solid var(--border); }
+    .setting-text { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .setting-text .hint { display: block; }
+    .setting-body { display: grid; gap: 2px; }
+
+    .help {
+      width: 22px; height: 22px; border-radius: 50%; border: 1px solid var(--border-strong);
+      background: var(--surface); color: var(--muted); font: 650 12px/1 system-ui, sans-serif;
+      display: inline-grid; place-items: center; cursor: pointer; flex: none;
+    }
+    .help:hover { color: var(--text); border-color: var(--text); }
+    #ttlHelpBtn { anchor-name: --ttl-help; }
+    #pinHelpBtn { anchor-name: --pin-help; }
+
+    .segmented { display: inline-flex; padding: 3px; gap: 2px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); }
+    .segmented input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+    .segmented label {
+      min-width: 64px; min-height: 32px; padding: 0 14px; border-radius: 999px; cursor: pointer;
+      display: grid; place-items: center; font-weight: 550; color: var(--muted); transition: background .15s, color .15s;
+    }
+    .segmented input:checked + label { background: var(--surface); color: var(--text); box-shadow: 0 1px 3px rgb(0 0 0 / .12); }
+    .segmented input:focus-visible + label { box-shadow: var(--ring); }
+
+    .switch {
+      appearance: none; flex: none; width: 44px; height: 26px; margin: 0; border-radius: 999px; cursor: pointer;
+      background: var(--border-strong); position: relative; transition: background .15s;
+    }
+    .switch::before {
+      content: ""; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%;
+      background: #fff; box-shadow: 0 1px 2px rgb(0 0 0 / .3); transition: translate .15s;
+    }
+    .switch:checked { background: var(--accent); }
+    .switch:checked::before { translate: 18px 0; }
+
+    .toggle { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; cursor: pointer; }
+    .toggle + .toggle, .toggle + .sub-setting { padding-top: 14px; border-top: 1px solid var(--border); }
+    .sub-setting { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .sub-setting select { width: auto; min-width: 260px; }
+
+    /* ── Popovers / dialogs ─────────────────────────────────── */
+    .pop {
+      margin: 0; max-width: min(340px, calc(100vw - 32px)); padding: 14px 16px; border-radius: 12px;
+      border: 1px solid var(--border); background: var(--surface); color: var(--text);
+      box-shadow: 0 12px 32px rgb(0 0 0 / .18); font-size: 13px; line-height: 1.55;
+      position-area: bottom span-right; position-try-fallbacks: flip-block, flip-inline; margin-block: 8px;
+    }
+    .pop p + p { margin-top: 8px; }
+    #ttlHelp { position-anchor: --ttl-help; }
+    #pinHelp { position-anchor: --pin-help; }
+    #keyPop { position-anchor: --key-badge; position-area: bottom span-left; width: min(380px, calc(100vw - 32px)); }
+    #keyPop .pop-title { font-weight: 650; margin-bottom: 6px; }
+    #keyPopKey { display: block; margin: 8px 0; padding: 8px 10px; border-radius: 8px; background: var(--surface-2); word-break: break-all; }
+    #keyPop .pop-actions { display: flex; gap: 8px; margin-top: 10px; }
+
+    dialog {
+      width: min(420px, calc(100vw - 32px)); padding: 22px; border: 1px solid var(--border); border-radius: var(--radius);
+      background: var(--surface); color: var(--text); box-shadow: 0 24px 64px rgb(0 0 0 / .3);
+    }
+    dialog::backdrop { background: rgb(8 10 16 / .45); backdrop-filter: blur(2px); }
+    dialog h2 { font-size: 17px; margin-bottom: 8px; }
+    dialog form { display: grid; gap: 18px; }
+    .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+    /* ── Patterns ───────────────────────────────────────────── */
+    .patterns-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 4px 12px; }
+    .pattern-item { display: flex; align-items: center; gap: 10px; min-height: 32px; cursor: pointer; font-size: 13px; }
+    .pattern-item input { width: 16px; height: 16px; accent-color: var(--accent); margin: 0; }
+
+    /* ── Site pills ─────────────────────────────────────────── */
+    .group-title { font-size: 12px; font-weight: 650; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+    .pills { display: flex; flex-wrap: wrap; gap: 8px; }
+    .pill, .pill-group {
+      min-height: 36px; border-radius: 999px; border: 1px solid var(--border-strong);
+      background: var(--surface); color: var(--muted); font: 550 13px/1 system-ui, sans-serif;
+    }
+    .pill { display: inline-flex; align-items: center; gap: 8px; padding: 0 14px; cursor: pointer; transition: background .15s, border-color .15s, color .15s; }
+    .pill::before { content: ""; width: 8px; height: 8px; border-radius: 50%; border: 2px solid currentColor; flex: none; }
+    .pill[aria-pressed="true"] { color: var(--text); }
+    .pill[aria-pressed="true"]::before { background: var(--accent); border-color: var(--accent); }
+    .pill:not(.pill-main)[aria-pressed="true"], .pill-group:has(.pill-main[aria-pressed="true"]) {
+      border-color: color-mix(in oklab, var(--accent) 55%, var(--border)); background: var(--accent-soft);
+    }
+    .pill[aria-pressed="false"] { text-decoration: line-through; text-decoration-color: color-mix(in oklab, currentColor 60%, transparent); }
+    .pill:hover { border-color: var(--accent); }
+    .pill-group { display: inline-flex; align-items: center; overflow: hidden; }
+    .pill-group .pill { border: 0; min-height: 34px; background: transparent; border-radius: 999px 0 0 999px; padding-right: 10px; }
+    .pill-sep { color: var(--border-strong); user-select: none; }
+    .pill-del {
+      display: grid; place-items: center; width: 38px; min-height: 34px; border: 0; background: transparent;
+      color: var(--muted); cursor: pointer; border-radius: 0 999px 999px 0;
+    }
+    .pill-del:hover { color: var(--danger); background: color-mix(in oklab, var(--danger) 10%, transparent); }
+    .pill-del svg { width: 16px; height: 16px; }
+    .sites-divider { height: 1px; background: var(--border); }
+    #customEmpty[hidden], .pills[hidden] { display: none; }
+
+    /* ── Save bar ───────────────────────────────────────────── */
+    .savebar {
+      position: sticky; bottom: 0; padding: 12px 16px; z-index: 5;
+      background: color-mix(in oklab, var(--surface) 88%, transparent); backdrop-filter: blur(10px);
+      border-top: 1px solid var(--border);
+    }
+    .savebar-inner { max-width: 760px; margin: 0 auto; display: flex; align-items: center; gap: 10px; }
+    #saveMsg { margin-right: auto; font-size: 13px; color: var(--ok); opacity: 0; transition: opacity .3s; }
     #saveMsg.visible { opacity: 1; }
+    #saveMsg.err { color: var(--danger); }
+
+    .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+    @media (prefers-reduced-motion: reduce) { *, *::before { transition: none !important; } }
+    @media (prefers-contrast: more) { :root { --border: var(--border-strong); --muted: var(--text); } }
+    @media (max-width: 520px) {
+      .card { padding: 16px; }
+      .setting { align-items: flex-start; }
+      .sub-setting select { min-width: 0; width: 100%; }
+    }
   </style>
 </head>
 <body>
-<div class="container">
+<main class="page">
 
-  <div class="page-header">
-    <span class="page-icon">🔐</span>
+  <header class="brand">
+    <img src="icons/icon48.png" alt="">
     <div>
-      <div class="page-title">SMP - Secure Messages Plugin</div>
-      <div class="page-subtitle">
-        Settings — <a href="https://github.com/pwn-all/secure-notes" target="_blank" rel="noopener noreferrer">secure-notes</a> · <a href="https://github.com/pwn-all/smp-plugin" target="_blank" rel="noopener noreferrer">smp-plugin</a>
-      </div>
+      <h1>SMP — Secure Messages</h1>
+      <p>Settings · <a href="https://github.com/pwn-all/secure-notes" target="_blank" rel="noopener noreferrer">secure-notes</a> · <a href="https://github.com/pwn-all/smp-plugin" target="_blank" rel="noopener noreferrer">smp-plugin</a></p>
     </div>
-  </div>
+  </header>
 
-  <!-- API Endpoint -->
-  <div class="card">
-    <div class="card-title">API Endpoint</div>
+  <!-- Server -->
+  <section class="card" aria-labelledby="serverTitle">
+    <h2 id="serverTitle">Server</h2>
     <div class="field">
-      <label for="apiEndpoint">SecNote server URL</label>
-      <input type="url" id="apiEndpoint" placeholder="https://your-secnote-instance.example.com">
-      <div class="field-hint">
-        URL of your self-hosted <strong>secure-notes</strong> instance.
-        HTTPS is required except for localhost. Signed API responses are verified before notes are created.
+      <label for="apiEndpoint">SecNote server</label>
+      <div class="input-row">
+        <div class="input-wrap">
+          <input type="url" id="apiEndpoint" placeholder="https://notes.example.com" spellcheck="false" autocomplete="off"
+            aria-describedby="endpointHint">
+          <button type="button" class="key-badge" id="keyBadge" popovertarget="keyPop" data-state="none"
+            aria-label="Server public key">!</button>
+        </div>
+        <button type="button" class="btn btn-secondary" id="testBtn">Test connection</button>
+      </div>
+      <p class="hint" id="endpointHint">Your self-hosted <strong>secure-notes</strong> server. HTTPS, or HTTP on localhost. Paste <code>URL#key</code> to check the server against a key you already know.</p>
+      <div id="testResult" role="status" aria-live="polite"></div>
+      <div id="tofuPanel" role="group" aria-labelledby="tofuTitle">
+        <div class="tofu-title" id="tofuTitle">Verify server identity</div>
+        <div class="tofu-pubkey mono" id="tofuFullKey"></div>
+        <div class="hint">Fingerprint <span class="mono" id="tofuFingerprint"></span>. Compare it with your server admin before trusting it.</div>
+        <div class="tofu-mismatch" id="tofuMismatch" style="display:none"></div>
+        <div class="tofu-actions">
+          <button type="button" class="btn btn-primary btn-sm" id="tofuTrustBtn">Trust this server</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="tofuDismissBtn">Dismiss</button>
+        </div>
       </div>
     </div>
-    <div class="test-row">
-      <button class="btn btn-secondary" id="testBtn">Test connection</button>
-      <label class="pin-toggle" title="Include the server's public key in generated SecNote links so recipients can verify the source">
-        <input type="checkbox" id="pinPubkeyCb" checked>
-        Pin server pub key on link
-      </label>
-    </div>
-    <div id="testResult"></div>
-    <div id="tofuPanel">
-      <div class="tofu-title">Verify server identity</div>
-      <div class="tofu-pubkey" id="tofuFullKey"></div>
-      <div class="tofu-fp">Fingerprint: <span id="tofuFingerprint"></span></div>
-      <div class="tofu-mismatch" id="tofuMismatch" style="display:none"></div>
-      <div class="tofu-actions">
-        <button class="btn btn-trust" id="tofuTrustBtn">Trust this server</button>
-        <button class="btn btn-dismiss" id="tofuDismissBtn">Dismiss</button>
-      </div>
-    </div>
-  </div>
 
-  <!-- TTL -->
-  <div class="card">
-    <div class="card-title">Default Note TTL</div>
-    <div class="field">
-      <label for="ttlSel">Secret links self-destruct after</label>
-      <select id="ttlSel">
-        <option value="43200">12 hours</option>
-        <option value="86400" selected>24 hours</option>
-      </select>
-      <div class="field-hint">
-        You can override this per-message in the confirmation dialog.
-        Current secure-notes servers accept 12h and 24h note lifetimes.
+    <div class="setting">
+      <div class="setting-text">
+        <span class="setting-label" id="ttlLabel">Link lifetime</span>
+        <button type="button" class="help" id="ttlHelpBtn" popovertarget="ttlHelp" aria-label="About link lifetime">?</button>
+      </div>
+      <div class="segmented" role="radiogroup" aria-labelledby="ttlLabel">
+        <input type="radio" name="ttl" id="ttl12" value="43200"><label for="ttl12">12h</label>
+        <input type="radio" name="ttl" id="ttl24" value="86400" checked><label for="ttl24">24h</label>
       </div>
     </div>
-  </div>
+
+    <div class="setting">
+      <div class="setting-text">
+        <label class="setting-label" for="pinPubkeyCb">Pin server key in links</label>
+        <button type="button" class="help" id="pinHelpBtn" popovertarget="pinHelp" aria-label="About pinning the server key">?</button>
+      </div>
+      <input type="checkbox" role="switch" class="switch" id="pinPubkeyCb" checked>
+    </div>
+  </section>
 
   <!-- Behavior -->
-  <div class="card">
-    <div class="card-title">Behavior</div>
-    <label class="toggle-row">
-      <input type="checkbox" id="autoReplaceCb">
-      <div>
-        <div class="toggle-label">Auto-replace secrets without confirmation</div>
-        <div class="field-hint" style="margin-top:3px">
-          When enabled, all detected secrets are secured and replaced immediately —
-          no confirmation dialog. If securing fails, the dialog opens as a fallback.
-        </div>
-      </div>
+  <section class="card" aria-labelledby="behaviorTitle">
+    <h2 id="behaviorTitle">Behavior</h2>
+    <label class="toggle">
+      <span class="setting-body">
+        <span class="setting-label">Replace secrets without asking</span>
+        <span class="hint">Secures and replaces every detected secret at once, no dialog. If that fails, the dialog opens.</span>
+      </span>
+      <input type="checkbox" role="switch" class="switch" id="autoReplaceCb">
     </label>
-    <label class="toggle-row" style="margin-top:12px">
-      <input type="checkbox" id="statEnabledCb" checked>
-      <div>
-        <div class="toggle-label">Detect high-entropy secrets in prose</div>
-        <div class="field-hint" style="margin-top:3px">
-          Scans free-form text for password-like tokens using Shannon entropy, even
-          without a recognised keyword prefix. Works across all languages.
-        </div>
-      </div>
+    <label class="toggle">
+      <span class="setting-body">
+        <span class="setting-label">Find random-looking secrets in text</span>
+        <span class="hint">Flags password-like tokens by their randomness, without a keyword such as “password:”. Works in any language.</span>
+      </span>
+      <input type="checkbox" role="switch" class="switch" id="statEnabledCb" checked>
     </label>
-    <div style="margin-top:10px; display:flex; align-items:center; gap:10px">
-      <label for="statSensitivitySel" style="font-size:13px; color:var(--text-secondary, #666)">Sensitivity:</label>
-      <select id="statSensitivitySel" style="font-size:13px; padding:3px 7px; border-radius:4px; border:1px solid var(--border,#ccc)">
-        <option value="low">Low — fewer alerts, higher confidence only</option>
+    <div class="sub-setting">
+      <label for="statSensitivitySel" class="hint">Sensitivity</label>
+      <select id="statSensitivitySel">
+        <option value="low">Low — fewer alerts</option>
         <option value="medium" selected>Medium — balanced (recommended)</option>
-        <option value="high">High — more alerts, may include borderline tokens</option>
+        <option value="high">High — more alerts, some borderline</option>
       </select>
     </div>
-  </div>
+  </section>
 
-  <!-- Pattern toggles -->
-  <div class="card">
-    <div class="card-title">Detection Patterns</div>
-    <div class="patterns-grid" id="patternsGrid">
-      <!-- inserted by options.js -->
+  <!-- Detection patterns -->
+  <section class="card" aria-labelledby="patternsTitle">
+    <h2 id="patternsTitle">Detection patterns</h2>
+    <div class="patterns-grid" id="patternsGrid"><!-- options.js --></div>
+  </section>
+
+  <!-- Sites -->
+  <section class="card" aria-labelledby="sitesTitle">
+    <div class="card-head">
+      <h2 id="sitesTitle">Sites</h2>
+      <p class="hint">Click a site to switch protection on or off. Changes apply at once, also in open tabs.</p>
     </div>
+    <h3 class="group-title" id="builtinTitle">Built-in</h3>
+    <div class="pills" id="builtinPills" role="group" aria-labelledby="builtinTitle"></div>
+    <div class="sites-divider" role="separator"></div>
+    <h3 class="group-title" id="customTitle">Custom</h3>
+    <div class="pills" id="customPills" role="group" aria-labelledby="customTitle"></div>
+    <p class="hint" id="customEmpty">To add a site, right-click its message field and choose <strong>Protect messages on this site (SMP)</strong>.</p>
+  </section>
+</main>
+
+<footer class="savebar">
+  <div class="savebar-inner">
+    <span id="saveMsg" role="status" aria-live="polite"></span>
+    <button type="button" class="btn btn-ghost" id="resetBtn">Reset to defaults</button>
+    <button type="button" class="btn btn-primary" id="saveBtn">Save settings</button>
   </div>
+</footer>
 
-  <!-- Custom Sites -->
-  <div class="card">
-    <div class="card-title">Sites</div>
-
-    <div class="field">
-      <label>Built-in platforms (always active)</label>
-      <div class="builtin-tags" style="margin-top: 6px">
-        <span class="builtin-tag">app.slack.com</span>
-        <span class="builtin-tag">discord.com/channels</span>
-        <span class="builtin-tag">web.telegram.org</span>
-        <span class="builtin-tag">teams.live.com/v2/</span>
-        <span class="builtin-tag">web.whatsapp.com</span>
-        <span class="builtin-tag">mail.google.com</span>
-        <span class="builtin-tag">chat.google.com</span>
-        <span class="builtin-tag">linkedin.com/messaging</span>
-        <span class="builtin-tag">mail.proton.me</span>
-        <span class="builtin-tag">*/owa/*</span>
-      </div>
-    </div>
-
-    <div class="field">
-      <label>Custom sites</label>
-      <div class="field-hint" style="margin-bottom: 10px">
-        Add any HTTPS site where you want SMP - Secure Messages Plugin to scan message inputs. HTTP is allowed only on localhost or 127.0.0.1.<br>
-        Use a URL glob (<code>*</code> matches any segment, <code>**</code> across slashes).<br>
-        Set the <strong>input type</strong> and an optional <strong>CSS selector</strong> (.class or #id)
-        to target only the specific message input — not all text fields on the page.
-      </div>
-      <div class="rules-list" id="rulesList">
-        <!-- inserted by options.js -->
-      </div>
-    </div>
-
-    <button class="btn btn-secondary" id="addRuleBtn" style="margin-top: 4px">+ Add site</button>
-  </div>
-
-  <!-- Trusted Servers -->
-  <div class="card">
-    <div class="card-title">Trusted Servers</div>
-    <div id="trustedServersWrap">
-      <p class="trusted-empty">No trusted servers yet. Test a connection to add one.</p>
-    </div>
-  </div>
-
-  <!-- Save / status -->
-  <div class="actions">
-    <span id="saveMsg">✓ Saved</span>
-    <button class="btn btn-secondary" id="resetBtn">Reset to defaults</button>
-    <button class="btn btn-primary"   id="saveBtn">Save settings</button>
-  </div>
-
+<div class="pop" id="ttlHelp" popover>
+  <p>How long a one-time link waits on your SecNote server. The note is destroyed the moment it is opened; if nobody opens it, the server deletes it after 12 or 24 hours.</p>
+  <p>You can still pick another lifetime for a single message in the confirmation dialog.</p>
 </div>
+<div class="pop" id="pinHelp" popover>
+  <p>Adds your server's public key to every link (<code>&amp;pin=…</code>). The recipient's page then checks that the note really comes from this server and warns if something in between answered instead.</p>
+  <p>Turn it off only if you need shorter links.</p>
+</div>
+<div class="pop" id="keyPop" popover>
+  <div class="pop-title" id="keyPopTitle">Server key</div>
+  <p class="hint" id="keyPopText"></p>
+  <code id="keyPopKey" hidden></code>
+  <div class="pop-actions" id="keyPopActions" hidden>
+    <button type="button" class="btn btn-secondary btn-sm" id="keyCopyBtn">Copy key</button>
+    <button type="button" class="btn btn-ghost btn-sm" id="keyForgetBtn">Forget key</button>
+  </div>
+</div>
+
+<dialog id="confirmDlg" aria-labelledby="confirmTitle">
+  <form method="dialog">
+    <div>
+      <h2 id="confirmTitle">Remove site?</h2>
+      <p class="hint" id="confirmText"></p>
+    </div>
+    <div class="dialog-actions">
+      <button class="btn btn-secondary" value="cancel" autofocus>Cancel</button>
+      <button class="btn btn-danger" value="ok" id="confirmOkBtn">Remove</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="addSiteDlg" aria-labelledby="addSiteTitle">
+  <form method="dialog">
+    <div>
+      <h2 id="addSiteTitle">Protect messages on <span id="addSiteHost"></span>?</h2>
+      <p class="hint">SMP will check message fields on this site for secrets before they are sent. Chrome asks you to allow access to the site.</p>
+    </div>
+    <div class="dialog-actions">
+      <button class="btn btn-secondary" value="cancel">Cancel</button>
+      <button class="btn btn-primary" value="ok" autofocus>Allow</button>
+    </div>
+  </form>
+</dialog>
+
 <script src="options.js"></script>
 </body>
 </html>

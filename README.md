@@ -33,7 +33,7 @@ Generated SecNote URLs are bearer secrets until first successful view or expiry.
 | **One-time view** | The original unmodified SecNote server software deletes the note on first successful retrieval; configurable TTL (12 h or 24 h) |
 | **Ed25519 response verification** | Every response must carry an `x-secnote-sig-v2` signature bound to the request (method, path, fresh request id, body hash); TOFU trust model; optional pubkey pinning in every link |
 | **Proof-of-Work** | Memory-hard Argon2id proof-of-work (`argon2id-leading-zero-bits`, ≈1 s on a desktop at the server defaults) solved in the service worker before note creation |
-| **Custom sites** | Extend coverage to any HTTPS site or localhost with a URL pattern and editor selector |
+| **Custom sites** | Right-click a message field on any HTTPS site (or localhost) → **Protect messages on this site (SMP)**: the site is guarded at once, no reload |
 | **Auto-replace mode** | Skip the confirmation dialog and replace silently on every send |
 
 ---
@@ -52,7 +52,7 @@ Generated SecNote URLs are bearer secrets until first successful view or expiry.
 | LinkedIn messaging | `https://www.linkedin.com/*`, message composers only (with LinkedIn's default "Click Send", an Enter after a secret secures the text in place and Send sends it) |
 | Proton Mail | `https://mail.proton.me/*` (Ctrl/Cmd+Enter or Send sends a mail) |
 | Outlook Web App | `https://*/owa/*`, `https://*/*/owa/*` (Exchange on-premises; add `outlook.office.com`, `outlook.live.com` or `outlook.cloud.microsoft` as a custom site) |
-| Custom sites | Configurable in Settings |
+| Custom sites | Added from a site's message field (right-click); each built-in or custom site can be switched off in Settings |
 
 ---
 
@@ -134,7 +134,7 @@ but they do receive the SecNote bearer URL until it is viewed or expires
 | `dist/secretDetector.js` | Isolated | Compiled secret-detection engine (40 patterns + entropy). Chromium injects a content-script file once per frame, so it runs only next to `bridge.js`; `bridge.js` marks a composer that holds a secret with `data-secnote-sensitive="1"` for `interceptor.js` |
 | `vendor/argon2.js` | Service worker | Argon2id in plain JavaScript, byte-identical copy of secure-notes `website/argon2.js` |
 | `popup.html/js` | Extension popup | Status display, quick-open settings, manual scan |
-| `options.html/js` | Extension options page | Full settings, custom rules, trust management |
+| `options.html/js` | Extension options page | Server and its key, link lifetime, behavior, patterns, sites on/off |
 
 ---
 
@@ -158,9 +158,10 @@ The SMP icon will appear in the toolbar.
 ### Configuration
 
 1. Click the SMP icon → **Settings**
-2. Enter your **SecNote API endpoint** and click **Test connection**
-3. Accept the server public key fingerprint (TOFU)
-4. Choose **TTL**, enable/disable detection patterns, and optionally add custom sites
+2. Enter your **SecNote server** and click **Test connection**
+3. Check the server's public key and choose **Trust this server** (TOFU); the **!** next to the server shows the trusted key later
+4. Pick the **link lifetime** (12h / 24h) and **Save settings**
+5. To guard another site, right-click its message field and choose **Protect messages on this site (SMP)**. In **Sites**, a click on a site switches it off or on; a custom site's bin removes it
 
 ---
 
@@ -170,6 +171,8 @@ The SMP icon will appear in the toolbar.
 |---|---|
 | `storage` | Persist settings across sessions via `chrome.storage.sync` |
 | `scripting` | Dynamically inject content scripts into custom user-defined sites |
+| `contextMenus` | The **Protect messages on this site (SMP)** item on editable fields |
+| `activeTab` | Start guarding the tab where that item was chosen, without a reload, and show a short confirmation there |
 | `https://*/*` *(optional)* | Required only when a custom site is added |
 | `http://localhost/*` *(optional)* | Testing against a local SecNote server |
 | `http://127.0.0.1/*` *(optional)* | Testing against a local SecNote server |
@@ -207,13 +210,14 @@ The extension never reads cookies, browsing history, or any content beyond the t
 | Setting | Default | Description |
 |---|---|---|
 | API Endpoint | — | SecNote server base URL |
-| TTL | 24 h | Maximum note lifetime before server auto-deletes; first successful view deletes earlier |
+| Link lifetime | 24 h | Maximum note lifetime before server auto-deletes; first successful view deletes earlier |
 | Pin pubkey | on | Embed server public key in every generated link so recipients can verify |
 | Auto-replace | off | Skip the confirmation dialog |
 | Statistical detection | on | Entropy-based detection for secrets without a named pattern |
 | Sensitivity | medium | Entropy threshold — low: 4.0 bit, medium: 3.5 bit, high: 3.0 bit |
 | Enabled patterns | all | Toggle individual detection rules |
-| Custom sites | none | URL glob + CSS selector for additional sites. On a custom site Enter and Ctrl/Cmd+Enter count as Send and Shift+Enter as a new line, in a `<textarea>` too; while the message holds a secret, a newline-only Enter opens the dialog as well. In a mail composer (a Subject field next to the body, also across the editor's iframe) Enter is a new line and only Ctrl/Cmd+Enter or Send sends. Buttons labelled Send, Submit, Post, Reply, Publish or Comment count as Send, also `<a>` links styled as buttons (webmail toolbars). Composers inside a web component's shadow root (chat widgets) are covered. Secrets are replaced in the editor's own model (what the site sends), not only on screen; a formatted mail body keeps its formatting, signature and quote; tested with Slate, Lexical, Quill (also Gemini's), ProseMirror, CKEditor 4 and 5, Draft.js, Trix, TinyMCE, RoosterJS 9 (also Proton Mail's, in a sandboxed iframe), Squire (SnappyMail), TinyMCE (Roundcube), Jodit, Element's Matrix Rich Text Editor, Nextcloud Talk's composer, chat widgets (Deep Chat, Bot Framework Web Chat) and plain `<textarea>` chats and forms (`npm run test:live`) |
+| Sites | all built-in on | Click a site in Settings to switch it off or on, in open tabs too. |
+| Custom sites | none | Added by right-clicking a message field: the rule covers every message field of that host (`*://host/**`), no selector, so a site redesign cannot silently turn it off. Rules saved by older versions keep their selector. On a custom site Enter and Ctrl/Cmd+Enter count as Send and Shift+Enter as a new line, in a `<textarea>` too; while the message holds a secret, a newline-only Enter opens the dialog as well. In a mail composer (a Subject field next to the body, also across the editor's iframe) Enter is a new line and only Ctrl/Cmd+Enter or Send sends. Buttons labelled Send, Submit, Post, Reply, Publish or Comment count as Send, also `<a>` links styled as buttons (webmail toolbars). Composers inside a web component's shadow root (chat widgets) are covered. Secrets are replaced in the editor's own model (what the site sends), not only on screen; a formatted mail body keeps its formatting, signature and quote; tested with Slate, Lexical, Quill (also Gemini's), ProseMirror, CKEditor 4 and 5, Draft.js, Trix, TinyMCE, RoosterJS 9 (also Proton Mail's, in a sandboxed iframe), Squire (SnappyMail), TinyMCE (Roundcube), Jodit, Element's Matrix Rich Text Editor, Nextcloud Talk's composer, chat widgets (Deep Chat, Bot Framework Web Chat) and plain `<textarea>` chats and forms (`npm run test:live`) |
 
 ---
 
