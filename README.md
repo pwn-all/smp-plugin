@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="logo.png" alt="SMP Logo" width="220" />
+<img src="logo.png" alt="SMP Logo" width="300" />
 
 # SMP - Secure Messages Plugin
 
