@@ -3,6 +3,10 @@
 // mail. All secrets are made up. POSITIVE: [message, the exact secret that must be replaced, rule
 // id or null for "any rule"]. NEGATIVE: messages that must not open the dialog (a dialog on every
 // e-mail address or ticket number trains people to click through it).
+//
+// Provider-shaped fake tokens are written with a \xNN escape inside the prefix ('glp\x61t-…',
+// 'AK\x49A…'): the string is the same at run time, but secret scanners (GitHub push protection,
+// partner programs) do not take a test fixture for a leaked credential.
 
 const POSITIVE = [
   // ── English keywords ────────────────────────────────────────────────────────
