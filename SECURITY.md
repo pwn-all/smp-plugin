@@ -38,6 +38,7 @@ The generated SecNote URL is a bearer secret until first successful view or expi
 - A compromised SecNote server that returns a malicious URL or tampers with the view-count (one-time view is server-enforced, not cryptographically enforced)
 - Recipients forwarding the SecNote URL before first view, or copying/re-posting the revealed plaintext after viewing
 - Side-channel attacks against the editor DOM before the extension intercepts the send action
+- Drafts saved while typing: mail clients and some messengers store the composer's text on their server before Send (draft autosave, cloud drafts); SMP acts on Send
 
 ---
 
@@ -95,7 +96,7 @@ Runs with direct access to the page's JavaScript environment. Required to interc
 
 Runs in Chrome's content script sandbox. Has access to the DOM but not to page JavaScript. Holds no encryption keys (those are computed in the background service worker). Communicates with the page only via `window.postMessage`.
 
-All `postMessage` communication between the two worlds uses the `__secnote` namespace prefix and is guarded by `event.source === window` or `event.origin === window.location.origin` checks so that cross-origin frames cannot inject commands.
+All `postMessage` communication between the two worlds uses the `__secnote` namespace prefix and is guarded by `event.source === window` or `event.origin === window.origin` checks so that cross-origin frames cannot inject commands.
 
 ### Service worker (`background.js`)
 
@@ -110,8 +111,8 @@ All cross-world and cross-frame `postMessage` calls in the extension follow thes
 | Direction | Guard |
 |---|---|
 | MAIN ← isolated | `event.source === window` check before handling any `__secnote` message |
-| Isolated ← MAIN | `event.origin === window.location.origin` at the top of the listener, before dispatching to any pending handler |
-| Isolated → MAIN | Target origin explicitly set to `window.location.origin`; never `'*'` |
+| Isolated ← MAIN | `event.origin === window.origin` (the document's origin, also right in an `about:blank` composer frame) at the top of the listener, before dispatching to any pending handler |
+| Isolated → MAIN | Target origin explicitly set to `window.origin`; never `'*'` |
 | Parent ↔ iframe | `e.origin` checked against known origin; `e.source` used for reply targeting |
 
 Failure to enforce these checks would allow a cross-origin frame (ad iframe, embedded widget) to resolve pending replacement handles with arbitrary data or inject text into the editor.
@@ -125,7 +126,7 @@ Failure to enforce these checks would allow a cross-origin frame (ad iframe, emb
 `dist/secretDetector.js` runs in the isolated world and scans editor text. It deliberately skips:
 
 - Credential and personal-info fields, where a secret is typed on purpose: `type="password"` (also after a "show password" toggle turns it into `type="text"`), `email`/`tel` inputs, `inputmode` tel/email/numeric/decimal (Telegram's phone field, one-time codes), one-time-code and credit-card `autocomplete`, and inputs whose name, id, label or placeholder names a password, secret, token or API/access/private key, or an e-mail, phone, login or address
-- Search boxes: `role=combobox`/`searchbox` rich editors (Discord's server search) and inputs named or labelled search (Telegram's `#telegram-search-input`)
+- Search boxes: `role=searchbox` editors, `role=combobox` editors labelled as a search (Discord's server search), and inputs named or labelled search (Telegram's `#telegram-search-input`). A combobox composer with autocomplete (HuggingChat) is scanned
 - Strings already containing `{SC:…}` placeholders (no re-encryption loops)
 - SecNote footer lines (`One-time view of secrets: <url>`); text typed after such a line is still scanned
 - Bare URLs (`see https://…`); URLs with embedded credentials or token parameters are still detected

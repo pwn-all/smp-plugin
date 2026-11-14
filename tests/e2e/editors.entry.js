@@ -25,7 +25,7 @@ window.SMPEditors = {
     const quill = new Quill(el, {
       modules: { keyboard: { bindings: { send: { key: 'Enter', shiftKey: false, handler() { onEnter(); return false; } } } } },
     });
-    return { root: quill.root, getText: () => quill.getText().replace(/\n$/, '') };
+    return { root: quill.root, quill, getText: () => quill.getText().replace(/\n$/, '') };
   },
 
   // WhatsApp Web composer is Lexical.

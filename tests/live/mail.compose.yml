@@ -1,0 +1,19 @@
+# A real webmail for `npm run test:live`: Roundcube 1.6 (elastic skin, TinyMCE 5 for HTML mail)
+# with GreenMail as its IMAP and SMTP server, which accepts any login and keeps every mail.
+#   docker compose -f tests/live/mail.compose.yml up -d
+#   ROUNDCUBE_URL=http://127.0.0.1:18000 GREENMAIL_API=http://127.0.0.1:18080 npm run test:live
+services:
+  greenmail:
+    image: greenmail/standalone:2.1.3
+    environment:
+      GREENMAIL_OPTS: -Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.auth.disabled
+    ports: ["127.0.0.1:18080:8080"]
+  roundcube:
+    image: roundcube/roundcubemail:1.6.11-apache
+    depends_on: [greenmail]
+    environment:
+      ROUNDCUBEMAIL_DEFAULT_HOST: greenmail
+      ROUNDCUBEMAIL_DEFAULT_PORT: "3143"
+      ROUNDCUBEMAIL_SMTP_SERVER: greenmail
+      ROUNDCUBEMAIL_SMTP_PORT: "3025"
+    ports: ["127.0.0.1:18000:80"]

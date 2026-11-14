@@ -256,8 +256,14 @@ function isSendKeyEvent(e) {
   if (mode === 'enter') return !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey;
   if (mode === 'ctrl')  return e.ctrlKey || e.metaKey;
 
-  // 'auto' — infer from element type
-  const el = e.target;
+  // 'auto' — infer from element type (a key re-dispatched on an <iframe>: the editor focused in it)
+  let el = eventTarget(e);
+  if (el?.tagName === 'IFRAME') el = deepActiveElement();
+  if (el?.tagName !== 'INPUT' && (el?.tagName === 'TEXTAREA' || el?.isContentEditable) && isMailComposer(el)) {
+    // A mail body: Enter starts a new line (a dialog there would end in pressing Send on a
+    // half-written mail); Ctrl/Cmd+Enter and the Send button send.
+    return e.ctrlKey || e.metaKey;
+  }
   // Chat composers send on Enter or Ctrl/Cmd+Enter; Shift+Enter is a newline. A <textarea>
   // whose Enter only adds a line still opens the dialog when it holds a secret: a false alarm
   // costs a click, a missed send leaks the secret.
@@ -265,10 +271,25 @@ function isSendKeyEvent(e) {
   return false;
 }
 
+// A mail compose window has a Subject field next to the body (Gmail, Outlook, Proton, Roundcube,
+// SnappyMail, Yandex); the body may sit in a same-origin iframe of it (TinyMCE, Proton).
+const SUBJECT_FIELD = ['name', 'id', 'aria-label', 'placeholder', 'data-testid']
+  .flatMap(a => [`input[${a}*="subject" i]`, `input[${a}*="тема" i]`]).join(',');
+
+function isMailComposer(editor) {
+  for (let el = editor, i = 0; el && i < 20; i++) {
+    el = el.parentElement || (() => { try { return el.ownerDocument?.defaultView?.frameElement || null; } catch { return null; } })();
+    if (el?.querySelector?.(SUBJECT_FIELD)) return true;
+  }
+  return false;
+}
+
 // ─── Editor helpers ───────────────────────────────────────────────────────────
 
+// contenteditable="", "plaintext-only" (Nextcloud Talk) and "true" all make an editor.
+const CONTENTEDITABLE = '[contenteditable]:not([contenteditable="false"])';
 const EDITOR_QUERY =
-  '[contenteditable="true"], textarea, input[type="text"], input[type="search"], input[type="url"]';
+  `${CONTENTEDITABLE}, textarea, input[type="text"], input[type="search"], input[type="url"]`;
 
 // Matches attribute values that identify personal-info / account fields.
 // These are never message bodies and must never be scanned for secrets.
@@ -293,8 +314,10 @@ function isPersonalInfoField(el) {
   // Their aria-label / placeholder carry channel and contact names ("Message #auth",
   // "Message #login-issues"), so only developer-set attributes are checked.
   if (tag === 'TEXTAREA' || el.isContentEditable || role === 'textbox') {
-    // Search boxes built on rich editors (Discord's server search is a Slate combobox).
-    if (role === 'combobox' || role === 'searchbox') return true;
+    // Search boxes built on rich editors: Discord's server search is a Slate combobox labelled
+    // "Search Server". A composer with autocomplete can be a combobox too (HuggingChat).
+    if (role === 'searchbox') return true;
+    if (role === 'combobox' && /\bsearch\b|поиск/i.test(`${el.getAttribute('aria-label') || ''} ${el.getAttribute('placeholder') || ''}`)) return true;
     const hay = [el.name, el.id, el.getAttribute('autocomplete'),
                   el.getAttribute('data-testid')].filter(Boolean).join(' ');
     return PERSONAL_INFO_RE.test(hay);
@@ -304,8 +327,8 @@ function isPersonalInfoField(el) {
   const type = (el.type || '').toLowerCase();
   if (type === 'password') passwordInputs.add(el);
   if (passwordInputs.has(el)) return true;
-  // Semantic input types that are never message bodies
-  if (/^(email|tel|number|password|date|datetime-local|time|month|week|color|range|file)$/.test(type)) return true;
+  // Semantic input types that are never message bodies (search: VK's chat search, site search boxes)
+  if (/^(email|tel|number|password|date|datetime-local|time|month|week|color|range|file|search)$/.test(type)) return true;
   // ARIA widget roles — UI controls, not text composition areas
   if (/^(combobox|listbox|option|spinbutton|slider|switch|menu|menuitem|tab|treeitem|grid|gridcell|row)$/.test(role)) return true;
   // aria-haspopup on an <input> means it opens a dropdown — not a free-text editor
@@ -342,7 +365,7 @@ function getActiveEditorQuery() {
   switch (rule?.inputType) {
     case 'textarea': return `textarea:is(${customSel})`;
     case 'input':    return `input:is(${customSel})`;
-    default:         return `[contenteditable="true"]:is(${customSel})`;
+    default:         return `${CONTENTEDITABLE}:is(${customSel})`;
   }
 }
 
@@ -359,9 +382,29 @@ function resolveEditorElement(el) {
   const tag = el.tagName;
   if (tag === 'TEXTAREA') return el;
   if (tag === 'INPUT' && /^(text|search|url)$/i.test(el.type || '')) return el;
-  if (el.matches?.('[contenteditable="true"]')) return el;
-  if (el.isContentEditable) return el.closest?.('[contenteditable="true"]') || el;
+  if (el.matches?.(CONTENTEDITABLE)) return el;
+  if (el.isContentEditable) return el.closest?.(CONTENTEDITABLE) || el;
   return null;
+}
+
+// Events from inside an open shadow root (Deep Chat, other web-component widgets) reach the
+// document retargeted to the host element; the first entry of the composed path is the real target.
+function eventTarget(e) {
+  const t = typeof e.composedPath === 'function' ? e.composedPath()[0] : e.target;
+  return t?.nodeType === Node.ELEMENT_NODE ? t : t?.parentElement || e.target;
+}
+
+// Also inside same-origin iframes: Proton's composer body is RoosterJS in a sandboxed frame no
+// content script runs in, and Proton re-dispatches its key events on the <iframe> element.
+function deepActiveElement() {
+  let el = document.activeElement;
+  for (let i = 0; el && i < 10; i++) {
+    let next = el.shadowRoot?.activeElement || null;
+    if (!next && el.tagName === 'IFRAME') { try { next = el.contentDocument?.activeElement || null; } catch {} }
+    if (!next || next === el) break;
+    el = next;
+  }
+  return el;
 }
 
 function resolveEventEditor(e) {
@@ -374,7 +417,7 @@ function resolveEventEditor(e) {
     if (editor) return editor;
   }
 
-  return resolveEditorElement(document.activeElement);
+  return resolveEditorElement(deepActiveElement());
 }
 
 function isInteractiveEditor(el) {
@@ -494,22 +537,31 @@ const SEND_BTN_SELECTORS = [
   '[data-testid="primaryButton"]',
   // ProtonMail
   '[data-testid="composer:send-button"]',
+  // VK Messenger
+  '[data-testid="vkme_composer_send"]',
   '.composer-send-button',
 ];
 
+// Webmail toolbars (SnappyMail, Roundcube) make Send an <a class="btn">, not a <button>.
+function buttonOf(el) {
+  return el?.closest?.('button,[role="button"],[type="button"],[type="submit"],a') || el;
+}
+
 function isSendButton(el) {
   if (!el) return false;
-  const target = el.closest('button,[role="button"],[type="button"],[type="submit"]') || el;
+  const target = buttonOf(el);
   // Buttons that open a dialog or menu are UI controls, not message-send triggers.
   // e.g. Discord's "Send a gift" button has aria-haspopup="dialog".
   const popup = (target.getAttribute('aria-haspopup') || '').toLowerCase();
   if (popup === 'dialog' || popup === 'menu' || popup === 'true' || popup === 'tree' || popup === 'grid') return false;
   if (SEND_BTN_SELECTORS.some(s => { try { return target.matches(s); } catch { return false; } })) return true;
   // Telegram's media caption dialogs label their Send button only with its text.
-  const text = target.matches('button,[role="button"]') ? (target.textContent || '').trim().slice(0, 40) : '';
+  const text = target.matches('button,[role="button"],a') ? (target.textContent || '').trim().slice(0, 40) : '';
   const label = (target.getAttribute('aria-label') || target.getAttribute('title') || target.getAttribute('data-tooltip') || text).toLowerCase();
+  // A link's text can be a whole chat-list entry ("…can you send me…"): its label must start with Send.
+  const sendRe = target.matches('a:not([role="button"])') ? /^[^\p{L}\d]*(?:send\b|отправить)/u : /\bsend\b|^отправить/;
   // "send" must appear but not as "send a/an <noun>" (e.g. "Send a gift", "Send an image")
-  if (/\bsend\b|^отправить/.test(label) && !/\bsend\s+an?\s/i.test(label)) return true;
+  if (sendRe.test(label) && !/\bsend\s+an?\s/i.test(label)) return true;
   // Forms and comment boxes on custom sites label it Submit, Post, Reply…, often on a
   // type=button that sends with fetch, so no submit event follows.
   const rule = getActivePlatformRule();
@@ -556,7 +608,13 @@ function pickEditorWithSecrets(nodes) {
 function composerEditorWithSecrets(editor, button) {
   if (!editor || getEditorSecrets(editor).length) return editor;
   for (let el = button; el && el !== document.body; el = el.parentElement) {
-    if (el.contains(editor)) return pickEditorWithSecrets(el.querySelectorAll(getActiveEditorQuery())) || editor;
+    if (el.contains(editor)) {
+      // The body may be in a same-origin iframe of the composer (Proton's RoosterJS, TinyMCE).
+      const frameEditors = [...el.querySelectorAll('iframe')].flatMap(f => {
+        try { return [...(f.contentDocument?.querySelectorAll(getActiveEditorQuery()) || [])]; } catch { return []; }
+      });
+      return pickEditorWithSecrets([...el.querySelectorAll(getActiveEditorQuery()), ...frameEditors]) || editor;
+    }
   }
   return editor;
 }
@@ -589,8 +647,7 @@ function markNextUserSend(editor) {
 function consumeAllowedUserSend(editor) {
   if (!allowNextUserSend) return false;
   const { editor: allowedEditor, text, expiresAt } = allowNextUserSend;
-  const doc = allowedEditor?.ownerDocument || document;
-  if (!allowedEditor || !doc.contains(allowedEditor) || Date.now() > expiresAt) {
+  if (!allowedEditor?.isConnected || Date.now() > expiresAt) {
     allowNextUserSend = null;
     return false;
   }
@@ -639,7 +696,7 @@ function safeSend(msg) {
 async function loadSettings() {
   settings = await safeSend({ action: 'getSettings' }).catch(() => null);
   // Track already-focused editor once custom rules are available
-  const editor = resolveEditorElement(document.activeElement) ||
+  const editor = resolveEditorElement(deepActiveElement()) ||
     pickBestEditor(document.querySelectorAll(getActiveEditorQuery()));
   if (isActiveSite() && editor) {
     lastFocusedEditor = editor;
@@ -728,7 +785,7 @@ function retriggerSend() {
         // check keyCode/which === 13 (jQuery-era apps).
         skipNext = true;
         const init = { key: keyEvent.key, code: 'Enter', keyCode: 13, which: 13, ctrlKey: keyEvent.ctrlKey,
-          metaKey: keyEvent.metaKey, shiftKey: keyEvent.shiftKey, bubbles: true, cancelable: true };
+          metaKey: keyEvent.metaKey, shiftKey: keyEvent.shiftKey, bubbles: true, cancelable: true, composed: true }; // composed: out of a shadow root, like a real key
         if (editor.dispatchEvent(new KeyboardEvent('keydown', init))) {
           editor.dispatchEvent(new KeyboardEvent('keypress', { ...init, charCode: 13 }));
         }
@@ -743,7 +800,7 @@ function retriggerSend() {
 // ─── Cross-frame message handling ────────────────────────────────────────────
 
 window.addEventListener('message', async e => {
-  if (e.origin !== window.location.origin) return;
+  if (e.origin !== window.origin) return;
 
   if (e.data?.__secnote === 'whatsappLexicalReplaced') {
     const pending = pendingLexicalReplacements.get(e.data.id);
@@ -757,7 +814,7 @@ window.addEventListener('message', async e => {
   if (e.data.__secnote === 'scanEditor' && window !== window.top) {
     const editor = lastFocusedEditor ||
       pickBestEditor(document.querySelectorAll(getActiveEditorQuery())) ||
-      resolveEditorElement(document.activeElement);
+      resolveEditorElement(deepActiveElement());
     if (!editor) {
       e.source.postMessage({ __secnote: 'scanDone', handled: false }, e.origin);
       return;
@@ -821,8 +878,8 @@ window.addEventListener('message', async e => {
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg.action === 'manualScan') {
     const editor =
-      resolveEditorElement(document.activeElement) ||
-      (lastFocusedEditor && document.contains(lastFocusedEditor) ? lastFocusedEditor : null) ||
+      resolveEditorElement(deepActiveElement()) ||
+      (lastFocusedEditor?.isConnected ? lastFocusedEditor : null) ||
       pickBestEditor(document.querySelectorAll(getActiveEditorQuery())) ||
       findEditorInSameOriginFrames();
     if (editor) {
@@ -1004,7 +1061,11 @@ function showModal(secrets, editor, targetDoc = document) {
 
   modalHost = targetDoc.createElement('div');
   modalHost.id = 'secnote-guard-host';
-  targetDoc.documentElement.appendChild(modalHost);
+  // A page's modal <dialog> (SnappyMail's compose window) makes everything outside it inert, so
+  // the confirmation goes inside it; the composer, inside it too, stays editable for the replacement.
+  let pageModal = null;
+  try { pageModal = editor?.closest?.('dialog:modal') || [...targetDoc.querySelectorAll('dialog:modal')].pop() || null; } catch {}
+  (pageModal || targetDoc.documentElement).appendChild(modalHost);
 
   const shadow = modalHost.attachShadow({ mode: 'open' });
   shadow.innerHTML = `<style>${MODAL_CSS}</style>${buildModalHTML(secrets, ttl)}`;
@@ -1090,9 +1151,10 @@ function hideModal() {
   if (modalHost) { modalHost.remove(); modalHost = null; }
 }
 
+// The dialog of a frame's script can sit in this document (iframe composers), so match it by id.
 function isEventFromExtensionUi(e) {
   const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
-  return modalHost && path.includes(modalHost);
+  return path.some(n => n === modalHost || n?.id === 'secnote-guard-host');
 }
 
 // ─── Bundle helpers ───────────────────────────────────────────────────────────
@@ -1100,13 +1162,17 @@ function isEventFromExtensionUi(e) {
 // Signal the MAIN-world interceptor to repair the next outgoing app payload.
 // Some chat apps send from an internal model, a worker, or a request body built
 // before our visible DOM update has fully propagated.
+// window.origin, not location.origin: in an about:blank composer frame (Proton) location.origin is
+// "null" while the document has its parent's origin, and postMessage to "null" throws.
 function postFetchReplace(numbered, url) {
-  window.postMessage({
-    __secnote_fetch_replace: true,
-    numbered: numbered.map(s => ({ value: s.value, placeholder: s.placeholder })),
-    url,
-    host: getPlatformId(),
-  }, window.location.origin);
+  try {
+    window.postMessage({
+      __secnote_fetch_replace: true,
+      numbered: numbered.map(s => ({ value: s.value, placeholder: s.placeholder })),
+      url,
+      host: getPlatformId(),
+    }, window.origin);
+  } catch {} // an opaque-origin frame; the replacement in the editor still runs
 }
 
 async function secureOne(value, ttl) {
@@ -1304,7 +1370,7 @@ function requestPageLexicalReplaceMessage(editor, text) {
         __secnote: 'whatsappLexicalReplace',
         id,
         text,
-      }, window.location.origin);
+      }, window.origin);
       editor.dispatchEvent(new win.Event('secnote-whatsapp-lexical-replace-message', {
         bubbles: true,
         composed: true,
@@ -1406,6 +1472,9 @@ function replaceContentEditableText(editor, text, numberedSecrets = []) {
 
   let inserted = false;
   try {
+    // Delete the selection first: inserting over it, Element's rich text composer (a Rust model)
+    // dropped the first line.
+    doc.execCommand('delete', false, null);
     inserted = doc.execCommand('insertText', false, lines[0]);
     for (let i = 1; i < lines.length; i++) {
       const broke = doc.execCommand('insertLineBreak', false, null);
@@ -1420,9 +1489,13 @@ function replaceContentEditableText(editor, text, numberedSecrets = []) {
     editor.textContent = text;
   }
 
-  dispatchModelReplacementEvents(editor, text);
+  // Editors that keep a model read execCommand's DOM mutations (Quill, ProseMirror, Trix). The
+  // paste is only the fallback: an app that handles paste itself can empty the composer a moment
+  // later (Gemini reads the system clipboard, not the synthetic one), and an empty composer is
+  // not a secured one.
+  if (!inserted || !isSecuredEditorText(editor, numberedSecrets)) dispatchModelReplacementEvents(editor, text);
 
-  return !hasUnprotectedSecrets(editor, numberedSecrets);
+  return isSecuredEditorText(editor, numberedSecrets);
 }
 
 // Apply bundle replacements to a contenteditable editor.
@@ -1437,6 +1510,8 @@ function replaceContentEditableText(editor, text, numberedSecrets = []) {
 //  • RoosterJS / generic contenteditable (ProtonMail…) — surgical TreeWalker replacement
 //    preserves HTML structure (signatures, quotes) and avoids the heavy change pipeline that
 //    causes "Editor is already disposed" on RoosterJS when full content is replaced.
+const FORMATTING = 'b,strong,i,em,u,s,a,ul,ol,blockquote,pre,code,img,table,h1,h2,h3,h4,[style]';
+
 function applyBundleToEditor(editor, numberedSecrets, url) {
   if (!editor.isContentEditable) {
     setEditorText(editor, applyBundleToText(getEditorText(editor), numberedSecrets, url, editor));
@@ -1456,7 +1531,11 @@ function applyBundleToEditor(editor, numberedSecrets, url) {
     isSlackEditor(editor) ||
     editor.matches('.ql-editor') || // Quill on any site drops a <div> appended to its root
     isTelegramEditor(editor) ||
-    isPasteModelEditor(editor);
+    isPasteModelEditor(editor) ||
+    // Any other plain-text composer may keep its own model that only sees typing-like edits
+    // (Element's rich text composer); a mail body or formatted text keeps its formatting,
+    // signature and quote with the text-node edit below.
+    (!isMailComposer(editor) && !editor.querySelector(FORMATTING));
   if (isModelDrivenChatEditor) {
     const replaced = replaceContentEditableText(editor, applyBundleToText(getEditorText(editor), numberedSecrets, url, editor), numberedSecrets);
     updateDiscordEditorSensitivity(editor);
@@ -1681,7 +1760,11 @@ function triggerScan(editor, button, keyEvent, form = null, submitter = null, pr
   if (settings?.autoReplace) {
     autoReplaceAll(editor, secrets);
   } else {
-    showModal(secrets, editor);
+    // A send from a composer in a same-origin iframe (Proton's body): the dialog covers the page,
+    // not the frame.
+    let targetDoc = document;
+    try { if (window !== window.top && window.parent?.document) targetDoc = window.parent.document; } catch {}
+    showModal(secrets, editor, targetDoc);
   }
 }
 
@@ -1751,15 +1834,16 @@ function handleSendButtonPress(e) {
   const isClick = e.type === 'click';
   if (!isClick && e.button !== 0) return;
   if (isClick && skipNext) { skipNext = false; return; }
+  const target = eventTarget(e);
   if (scanInProgress) {
-    if (isClick || isSendButton(e.target)) { e.stopImmediatePropagation(); e.preventDefault(); }
+    if (isClick || isSendButton(target)) { e.stopImmediatePropagation(); e.preventDefault(); }
     return;
   }
   if (!getActivePlatformRule()) return;
-  if (!isSendButton(e.target)) return;
+  if (!isSendButton(target)) return;
 
-  const button = e.target.closest('button,[role="button"]') || e.target;
-  const editor = composerEditorWithSecrets(findEditorNearButton(e.target), button);
+  const button = buttonOf(target);
+  const editor = composerEditorWithSecrets(findEditorNearButton(target), button);
 
   if (editor) {
     // After "Secure & Send" on Discord (manual re-send path), allowNextUserSend is set.
@@ -1811,7 +1895,7 @@ function handleSendButtonPress(e) {
     },
   };
   childFrames.forEach(w => {
-    try { w.postMessage(msg, window.location.origin); }
+    try { w.postMessage(msg, window.origin); }
     catch {}
   });
 }
@@ -1882,7 +1966,7 @@ function findEditorNearButton(btn) {
     if (lastFocusedEditor && clickedComposer.contains(lastFocusedEditor)) return lastFocusedEditor;
   }
 
-  if (lastFocusedEditor && document.contains(lastFocusedEditor)) {
+  if (lastFocusedEditor?.isConnected) {
     return lastFocusedEditor;
   }
 
@@ -1902,17 +1986,17 @@ function findEditorNearButton(btn) {
 
   // Clicking the send button shifts focus away from the editor, so
   // document.activeElement is now the button — use the last tracked editor instead.
-  if (lastFocusedEditor && isInteractiveEditor(lastFocusedEditor) && document.contains(lastFocusedEditor)) {
+  if (lastFocusedEditor?.isConnected && isInteractiveEditor(lastFocusedEditor)) {
     return lastFocusedEditor;
   }
-  return resolveEditorElement(document.activeElement);
+  return resolveEditorElement(deepActiveElement());
 }
 
 // ─── Focus tracking (lastFocusedEditor — used by button-click send detection) ─
 
 document.addEventListener('focusin', e => {
   if (!isActiveSite()) return;
-  const editor = resolveEditorElement(e.target);
+  const editor = resolveEditorElement(eventTarget(e));
   if (editor) {
     lastFocusedEditor = editor;
     updateDiscordEditorSensitivity(editor);

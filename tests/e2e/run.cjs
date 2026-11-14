@@ -93,7 +93,7 @@ async function typeMessage(page, svc, lines) {
   const frame = svc.editorFrame ? page.frameLocator(svc.editorFrame) : page;
   await frame.locator(svc.editor).click();
   for (let i = 0; i < lines.length; i++) {
-    if (i) await page.keyboard.press('Shift+Enter');
+    if (i) await page.keyboard.press(svc.newline || 'Shift+Enter'); // mail bodies: a plain Enter, as people type
     await page.keyboard.type(lines[i], { delay: 0 });
   }
 }
@@ -189,7 +189,7 @@ test.after(async () => {
   if (extensionDir) rmSync(extensionDir, { recursive: true, force: true });
 });
 
-const only = process.env.ONLY ? s => s.name.toLowerCase().includes(process.env.ONLY.toLowerCase()) : () => true;
+const only = process.env.ONLY ? s => process.env.ONLY.toLowerCase().split(',').some(o => s.name.toLowerCase().includes(o)) : () => true;
 
 for (const svc of SERVICES.filter(only)) {
   test(`${svc.name}: secrets are replaced by a working SecNote link before sending`, async t => {
@@ -248,6 +248,31 @@ for (const svc of SERVICES.filter(only)) {
     }
   });
 }
+
+(only({ name: 'formatting' }) ? test : test.skip)('formatting: bold text in a custom-site composer stays bold after Secure & Send', async () => {
+  const svc = SERVICES.find(s => s.name === 'Custom: chat widget that sends on keypress');
+  const { page, errors } = await openService(svc);
+  try {
+    // The widget clears its composer on send: keep what the app read.
+    await page.evaluate(sel => document.querySelector(sel).addEventListener('keypress', e => { window.__html = e.target.innerHTML; }, true), svc.editor);
+    await page.locator(svc.editor).click();
+    await page.keyboard.press('Control+b');
+    await page.keyboard.type('Deploy', { delay: 0 });
+    await page.keyboard.press('Control+b');
+    await page.keyboard.press('Shift+Enter');
+    await page.keyboard.type(LINES[1], { delay: 0 });
+    const before = sent.length;
+    await page.keyboard.press('Enter');
+    await page.locator('#secureBtn').click({ timeout: 5000 });
+    await waitForSent(before, new URL(svc.url).host);
+    const html = await page.evaluate(() => window.__html);
+    assert.match(html, /<b>Deploy<\/b>/, `formatting lost:\n${html}`);
+    assert.match(html, /\{SC:0001\}/, `not secured:\n${html}`);
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
+});
 
 async function typeInto(page, selector, value) {
   await page.locator(selector).click();
@@ -343,7 +368,7 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
 
 // Search boxes send what is typed (looking up a leaked token is a search), and buttons next to the
 // composer that open a menu or dialog are not Send, even while the composer holds a secret.
-(only({ name: 'search' }) ? test : test.skip)('search boxes and menu buttons next to a composer never open the dialog', async () => {
+(only({ name: 'search' }) ? test : test.skip)('search boxes, menu buttons and links next to a composer never open the dialog', async () => {
   const query = `password: ${SECRETS.password}`;
   const cases = [
     ['Slack (Quill', 'app.slack.com', async page => {
@@ -360,6 +385,19 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
       await typeInto(page, '#search [data-slate-editor]', query);
     }],
     ['Telegram Web A (ProseMirror', 'web.telegram.org', page => typeInto(page, '#telegram-search-input', query)],
+    // A message-list link whose text mentions "send" is not a Send button.
+    ['Custom: webmail compose', 'webmail.snappy.test', async page => {
+      await typeInto(page, '.squire-wysiwyg', query);
+      await page.click('.messageListItem');
+      assert.equal(await page.evaluate(() => window.__opened), 'message 1');
+    }, 'none'],
+    ['Custom: VK Messenger composer', 'vk.ru', async page => {
+      await typeInto(page, '[data-testid=vkme_composer_input]', 'see you');
+      await page.keyboard.press('Control+A'); await page.keyboard.press('Backspace');
+      await page.click('[data-testid=vkme_composer_send]'); // empty composer: records a voice message
+      assert.equal(await page.evaluate(() => window.__opened), 'voice message');
+      await typeInto(page, '[type=search]', query);
+    }],
     ['Custom: Gmail compose, Send', 'mail.google.com', async page => {
       await typeInto(page, '.Am.editable', query);
       await page.click('[aria-label="More send options"]');

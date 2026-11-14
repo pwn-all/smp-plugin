@@ -164,6 +164,7 @@ const SERVICES = [
       document.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } });
       document.querySelector('button[title=Send]').onclick = send;`,
     editor: '#composer',
+    newline: 'Enter',
     fields: [['[aria-label=To]', 'ops@corp.example'], ['[aria-label="Add a subject"]', 'staging access']],
     send: 'ctrl+enter',
     transport: text => fetch('/owa/service.svc?action=CreateItem', {
@@ -245,6 +246,7 @@ const SERVICES = [
       document.querySelector('[name=q]').addEventListener('keydown', e => { if (e.key === 'Enter')
         fetch('/sync/u/0/i/bv', { method: 'POST', body: JSON.stringify({ q: e.target.value }) }); });`,
     editor: '.Am.editable',
+    newline: 'Enter',
     fields: [['[aria-label="To recipients"]', 'ops@corp.example'], ['[name=subjectbox]', 'staging access']],
     send: '.aoO',
     transport: text => fetch('/mail/u/0/sendmail', { method: 'POST', body: new URLSearchParams({
@@ -288,6 +290,140 @@ const SERVICES = [
     editor: '.cs-message-input__content-editor',
     send: 'enter',
     transport: fetchJson('/api/support/messages'),
+  },
+  {
+    // Webmail clients (SnappyMail, Roundcube) make Send an <a class="btn"> link. SnappyMail opens
+    // compose as a modal <dialog>, which makes the rest of the page inert. The body is a
+    // Squire-style editor (its DOM is its model) written as <div contenteditable>, and the Subject
+    // is filled last, so the send starts from a field without the secret.
+    name: 'Custom: webmail compose, Send is an <a> link, body is <div contenteditable>',
+    url: 'https://webmail.snappy.test/#/mailbox/INBOX/compose',
+    custom: { pattern: '*://webmail.snappy.test/**', inputType: 'div', inputSelector: '' },
+    body: `<dialog id="V-PopupsCompose"><div class="btn-toolbar">
+        <a class="btn btn-success" data-bind="command: sendCommand"><i class="fontastic">✈</i> <span class="hide-mobile">Send</span></a>
+        <a class="btn button-save"><i class="fontastic">💾</i> <span class="hide-mobile">Save</span></a></div>
+      <input type="text" list="emailaddresses-datalist" autocomplete="off" aria-label="To">
+      <input type="text" name="subject" autocomplete="off" aria-label="Subject">
+      <div class="squire-wysiwyg" contenteditable spellcheck="true"></div>
+      <p>In reply to <a class="messageListItem" href="#/mailbox/INBOX/1">Re: can you send me the staging password?</a></p></dialog>`,
+    script: `document.getElementById('V-PopupsCompose').showModal();
+      const body = document.querySelector('.squire-wysiwyg');
+      document.querySelector('a.btn-success').onclick = () => __send(body.innerText);
+      document.querySelector('.messageListItem').onclick = e => { e.preventDefault(); window.__opened = 'message 1'; };`,
+    editor: '.squire-wysiwyg',
+    newline: 'Enter',
+    fields: [['[aria-label=To]', 'ops@corp.example'], ['[name=subject]', 'staging access']],
+    send: 'a.btn-success',
+    transport: text => fetch('/?/Json/&q[]=/0/', { method: 'POST', body: JSON.stringify({ Action: 'SendMessage',
+      to: document.querySelector('[aria-label=To]').value, subject: document.querySelector('[name=subject]').value, plain: text }) }),
+  },
+  {
+    // Proton Mail (mail.proton.me) composer as its open-source WebClients renders it: RoosterJS in
+    // a sandboxed iframe without src, driven by the page; Send outside the frame; the frame's key
+    // events re-dispatched on the <iframe> element (useBubbleIframeEvents) for Ctrl+Enter.
+    name: 'Custom: Proton Mail composer (RoosterJS in a sandboxed iframe)',
+    url: 'https://mail.proton.me/u/0/inbox',
+    custom: { pattern: '*://mail.proton.me/**', inputType: 'div', inputSelector: '' },
+    body: `<div class="composer" data-testid="composer">
+      <input id="to-composer-1" data-testid="composer:to" aria-label="To" autocomplete="off">
+      <input id="subject-composer-1" data-testid="composer:subject" placeholder="Subject" autocomplete="off">
+      <div class="editor-wrapper"><iframe title="Email composer" data-testid="rooster-iframe" style="width:600px;height:200px"
+        sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"></iframe></div>
+      <button type="button" class="button button-solid-norm composer-send-button" data-testid="composer:send-button">Send</button></div>`,
+    script: `const frame = document.querySelector('[data-testid=rooster-iframe]');
+      const doc = frame.contentDocument;
+      doc.body.innerHTML = '<div id="rooster-editor" style="min-height:150px"></div>';
+      const ed = SMPEditors.rooster(doc.getElementById('rooster-editor'));
+      for (const type of ['keydown', 'keyup']) doc.addEventListener(type, e => frame.dispatchEvent(new KeyboardEvent(type, e)));
+      const send = () => __send(ed.getText());
+      document.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } });
+      document.querySelector('[data-testid="composer:send-button"]').onclick = send;`,
+    editorFrame: '[data-testid=rooster-iframe]',
+    editor: '#rooster-editor',
+    newline: 'Enter',
+    fields: [['[data-testid="composer:to"]', 'ops@corp.example'], ['[data-testid="composer:subject"]', 'staging access']],
+    send: '[data-testid="composer:send-button"]',
+    transport: text => fetch('/api/mail/v4/messages', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ Message: { ToList: [{ Address: document.querySelector('[data-testid="composer:to"]').value }],
+        Subject: document.querySelector('[data-testid="composer:subject"]').value, Body: text, MIMEType: 'text/plain' } }) }),
+  },
+  {
+    // VK Messenger (vk.ru/im) as vk.ru renders it (structure only): VK's own editor on a
+    // contenteditable <span>, a Send button that records a voice message while the composer is
+    // empty, and a type=search chat search. VK is not built in; users add it as a custom site.
+    name: 'Custom: VK Messenger composer (contenteditable span)',
+    url: 'https://vk.ru/im/convo/2000000001',
+    custom: { pattern: '*://vk.ru/**', inputType: 'div', inputSelector: '' },
+    body: `<section class="ConvoList"><div class="ConvoList__search vkuiSearch__host"><label for="search-:r12:" class="vkuiSearch__label">Поиск</label>
+        <input class="vkuiSearch__nativeInput" type="search" id="search-:r12:" placeholder="Поиск" autocomplete="off" aria-label="Поиск по чатам и сообщениям"></div></section>
+      <div class="ConvoMain__composer"><div class="ConvoMain__composerContent ConvoComposer"><div class="ConvoComposer__inputPanel">
+        <button class="ConvoComposer__button" aria-label="Загрузить файл" data-testid="vkme_composer_attach_button">+</button>
+        <div role="presentation" class="ComposerInput ConvoComposer__inputWrapper"><span aria-hidden="true" class="ComposerInput__placeholder">Сообщение</span>
+          <div role="presentation"><span contenteditable="true" class="ComposerInput__input ConvoComposer__input" data-placeholder="Сообщение" inputmode="text"
+            data-testid="vkme_composer_input" translate="no" role="textbox" aria-multiline="true" aria-label="Сообщение" aria-disabled="false"></span></div></div>
+        <button data-testid="sticker-menu-button" class="ConvoComposer__button" aria-label="Выбрать эмодзи или стикер">☺</button></div>
+        <div class="DropdownReforged"><div class="DropdownReforged__trigger"><button class="ConvoComposer__button ConvoComposer__sendButton--mic"
+          aria-label="Начать запись голосового сообщения" data-testid="vkme_composer_send">➤</button></div></div></div></div>`,
+    script: `const input = document.querySelector('[data-testid=vkme_composer_input]');
+      const btn = document.querySelector('[data-testid=vkme_composer_send]');
+      const sync = () => { const has = !!input.innerText.trim();
+        btn.className = 'ConvoComposer__button ConvoComposer__sendButton--' + (has ? 'submit' : 'mic');
+        btn.setAttribute('aria-label', has ? 'Отправить' : 'Начать запись голосового сообщения'); };
+      input.addEventListener('input', sync);
+      const send = () => { if (!input.innerText.trim()) { window.__opened = 'voice message'; return; } __send(input.innerText); input.textContent = ''; sync(); };
+      input.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
+      btn.onclick = send;
+      document.querySelector('[type=search]').addEventListener('keydown', e => { if (e.key === 'Enter') fetch('/api/im/search?q=' + encodeURIComponent(e.target.value)); });`,
+    editor: '[data-testid=vkme_composer_input]',
+    send: 'enter',
+    transport: text => fetch('/api.php?act=a_send', { method: 'POST', body: new URLSearchParams({ peer_id: '2000000001', msg: text }) }),
+  },
+  {
+    // Web-component chat widgets (Deep Chat and others) keep the composer in an open shadow root:
+    // key and focus events reach the page retargeted to the host element.
+    name: 'Custom: chat web component, composer in a shadow root',
+    url: 'https://bot.shadow.test/help',
+    custom: { pattern: '*://bot.shadow.test/**', inputType: 'div', inputSelector: '' },
+    body: '<chat-box></chat-box>',
+    script: `customElements.define('chat-box', class extends HTMLElement { constructor() { super();
+        this.attachShadow({ mode: 'open' }).innerHTML = '<div id="input"><div id="text-input" contenteditable="true" style="min-height:40px;min-width:320px"></div>' +
+          '<div class="input-button" role="button" tabindex="0"><svg width="16" height="16"></svg></div></div>'; } });
+      const box = document.querySelector('chat-box'), input = box.shadowRoot.getElementById('text-input');
+      // The component listens on itself (as Lit components do): only a composed key event gets there.
+      box.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && e.composedPath()[0] === input) {
+        e.preventDefault(); __send(input.innerText); input.textContent = ''; } });`,
+    editor: '#text-input',
+    send: 'enter',
+    transport: fetchJson('/api/chat'),
+  },
+  {
+    // AI chat composers with autocomplete (HuggingChat) are a <textarea role="combobox">; only a
+    // combobox labelled as a search is a search box.
+    name: 'Custom: AI chat <textarea role=combobox>, Enter sends',
+    url: 'https://chat.combobox.test/',
+    custom: { pattern: '*://chat.combobox.test/**', inputType: 'div', inputSelector: '' },
+    body: `<form class="chat"><textarea rows="1" role="combobox" aria-autocomplete="list" aria-expanded="false" placeholder="Ask anything"></textarea>
+      <button type="submit" aria-label="Send message">↑</button></form>`,
+    script: `const form = document.querySelector('.chat'), ta = form.querySelector('textarea');
+      form.addEventListener('submit', e => { e.preventDefault(); __send(ta.value); ta.value = ''; });
+      ta.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); } });`,
+    editor: '.chat textarea',
+    send: 'enter',
+    transport: fetchJson('/chat/conversation/1'),
+  },
+  {
+    // Gemini's prompt is Quill, but the app handles paste itself from the system clipboard, where
+    // a synthetic paste put nothing: the composer is emptied just after the paste event.
+    name: 'Custom: Quill prompt whose app handles paste itself',
+    url: 'https://prompt.quill.test/app',
+    custom: { pattern: '*://prompt.quill.test/**', inputType: 'div', inputSelector: '' },
+    body: '<div class="text-input-field"><div id="composer"></div></div>',
+    script: `const ed = SMPEditors.quill(document.getElementById('composer'), { onEnter: () => { __send(ed.getText()); ed.quill.setText(''); } });
+      const systemClipboard = () => Promise.resolve('');
+      ed.root.addEventListener('paste', e => { e.stopImmediatePropagation(); systemClipboard().then(text => ed.quill.setText(text)); }, true);`,
+    editor: '.ql-editor',
+    send: 'enter',
+    transport: fetchJson('/_/BardChatUi/data/StreamGenerate'),
   },
   {
     name: 'Custom: classic forum <form method=post> with textarea',
@@ -348,6 +484,9 @@ SERVICES.push(
     editor: '#editable-message-text-modal', send: '.AttachmentModal button' },
   // custom: the site rule comes from the page above.
   { ...page('Custom: Gmail'), custom: undefined, name: 'Custom: Gmail compose, Ctrl+Enter from the Subject line', send: 'ctrl+enter' },
+  { ...page('Custom: Proton'), custom: undefined, name: 'Custom: Proton Mail: Ctrl+Enter in the body (re-dispatched on the iframe)',
+    fields: undefined, send: 'ctrl+enter' },
+  { ...page('Custom: VK'), custom: undefined, name: 'Custom: VK Messenger: Send button (records voice while empty)', send: '[data-testid=vkme_composer_send]' },
 );
 
 // Sign-in and settings forms on protected sites. Their fields are for credentials, so what is typed

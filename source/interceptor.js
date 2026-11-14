@@ -480,7 +480,7 @@
       id,
       ok,
       error,
-    }, window.location.origin);
+    }, window.origin);
   }
 
   function handleWhatsAppLexicalReplaceRequest(id, text, editor) {
@@ -502,7 +502,7 @@
 
   window.addEventListener('message', event => {
     if (event.source !== window) return;
-    if (event.origin !== window.location.origin) return;
+    if (event.origin !== window.origin) return;
     if (event.data?.__secnote !== 'whatsappLexicalReplace') return;
     handleWhatsAppLexicalReplaceRequest(event.data.id || '', event.data.text || '', null);
   }, true);
