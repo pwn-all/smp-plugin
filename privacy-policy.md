@@ -17,7 +17,7 @@ The developer of this extension **does not operate any servers, does not collect
 
 ### 2.1 Message content (processed locally, never sent to the developer)
 
-When a user types in a supported messaging application (Slack, Discord, Telegram Web, Microsoft Teams, WhatsApp Web, Gmail, Outlook Web App, or custom sites configured by the user), the extension scans the message text for secrets using local pattern matching.
+When a user types in a supported messaging application (Slack, Discord, Telegram Web, Microsoft Teams, WhatsApp Web, Gmail, Google Chat, Outlook Web App, or custom sites configured by the user), the extension scans the message text for secrets using local pattern matching.
 
 - All scanning is performed **entirely inside the user's browser**.
 - Message content is **never sent to any server controlled by the developer**.
@@ -76,7 +76,7 @@ The extension communicates **only** with the SecNote server URL entered by the u
 | `scripting` | Inject content scripts into user-configured custom sites |
 | `optional_host_permissions` (all https, localhost) | Allow the user to add custom messaging sites at runtime |
 
-Built-in content scripts run only on the explicitly listed messaging platforms (Slack, Discord, Telegram Web, Teams, WhatsApp Web, Gmail, Outlook Web App).
+Built-in content scripts run only on the explicitly listed messaging platforms (Slack, Discord, Telegram Web, Teams, WhatsApp Web, Gmail, Google Chat, Outlook Web App).
 
 ---
 

@@ -512,6 +512,34 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
   }
 });
 
+(only({ name: 'google chat in gmail' }) ? test : test.skip)('Google Chat inside Gmail: the chat.google.com frame is guarded', async () => {
+  const svc = SERVICES.find(s => s.name.startsWith('Google Chat'));
+  const page = await context.newPage();
+  try {
+    // Gmail's Chat panes are cross-origin frames from chat.google.com (GM_DYNAMITE_ENV_URLS).
+    await page.route('https://mail.google.com/chat/**', route => route.fulfill({ contentType: 'text/html',
+      body: `<!doctype html><iframe src="${svc.url}" style="width:800px;height:400px"></iframe>` }));
+    await page.goto('https://mail.google.com/chat/u/0/#chat/home');
+    const frame = page.frames().find(f => f.url().startsWith('https://chat.google.com/')) ||
+      await page.waitForEvent('frameattached').then(f => f.waitForURL(/chat\.google\.com/).then(() => f));
+    await frame.waitForFunction(() => window.__ready);
+    await page.waitForTimeout(300);
+    await typeMessage(page, { ...svc, editorFrame: 'iframe' }, LINES);
+    const before = sent.length;
+    await page.keyboard.press('Enter');
+    await page.frameLocator('iframe').locator('#secureBtn').click({ timeout: 5000 });
+    const payloads = await waitForSent(before, 'chat.google.com');
+    await page.waitForTimeout(700);
+    assert.equal(payloads.length, 1);
+    const raw = assertNoRawSecrets('Google Chat in Gmail', payloads);
+    assert.match(raw, LINK_RE);
+    const model = await frame.evaluate(() => window.__model.join('\n'));
+    for (const secret of Object.values(SECRETS)) assert.ok(!model.includes(secret), model);
+  } finally {
+    await page.close();
+  }
+});
+
 (only({ name: 'options' }) ? test : test.skip)('options page: test connection, trust the new server key, add a site, save', async () => {
   await sw.evaluate(async endpoint => {
     await chrome.storage.sync.set({ trustedApiKeys: {}, apiEndpoint: '' });

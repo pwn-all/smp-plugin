@@ -175,6 +175,37 @@ const SERVICES = [
     }),
   },
 
+  {
+    // chat.google.com (also the Chat frames inside Gmail) as it renders a space (no user data):
+    // a Closure g_editable contenteditable above the formatting toolbar, and "Send message"
+    // (disabled while empty) next to "Schedule send". The app bundle was not in the saved page, so
+    // the mock takes the strict reading: the text sent is a model kept from input events, not the DOM.
+    name: 'Google Chat (g_editable composer, Send message button)',
+    url: 'https://chat.google.com/app/chat/AAAAAAAAAAA',
+    body: `<div role="main" aria-label="Space"><c-wiz role="region"><div class="AYGmkd fb0g6"><div class="KCm9Q GdHcWc uhTKS ypYOfc"><div class="tAVIoc I9OJHe">
+        <div jsname="yrriRe" class="hj99tb KRoqRc editable" role="textbox" aria-label="History is on" aria-multiline="true" spellcheck="true"
+          id="hj99tb0" g_editable="true" contenteditable="true"><div><br></div></div></div></div>
+      <div role="toolbar" aria-label="Formatting options"><div role="button" aria-label="Bold">B</div><div role="button" aria-label="Italic">I</div>
+        <button aria-label="Insert link">L</button></div>
+      <button aria-label="Add emoji">:)</button><button aria-label="Upload file">+</button>
+      <button jsname="ssKfee" aria-label="Schedule send" disabled>⏱</button>
+      <button jsname="GBTyxb" aria-label="Send message" disabled>➤</button></div></c-wiz></div>`,
+    script: `const ed = document.getElementById('hj99tb0'), btn = document.querySelector('[jsname=GBTyxb]');
+      let model = '';
+      ed.addEventListener('input', () => {
+        model = [...ed.childNodes].map(n => n.nodeType === 1 ? n.innerText.replace(/\\n$/, '') : n.textContent).join('\\n');
+        btn.disabled = !model.trim();
+      });
+      const send = () => { if (!model.trim()) return; __send(model); ed.innerHTML = '<div><br></div>'; model = ''; btn.disabled = true; };
+      ed.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
+      btn.addEventListener('click', send);`,
+    editor: '.hj99tb.editable',
+    send: 'enter',
+    transport: text => fetch('/u/0/_/DynamiteWebUi/data/batchexecute?rpcids=Xk1Ide', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify([[['Xk1Ide', JSON.stringify([null, text]), null, 'generic']]]) }),
+  },
+
   // ── Custom sites ──────────────────────────────────────────────────────────
   {
     name: 'Custom: Mattermost-style React <textarea>, Enter sends',
@@ -513,6 +544,7 @@ SERVICES.push(
   { ...page('Telegram Web K'), name: 'Telegram Web K: photo caption popup, Send button labelled by text',
     editor: '.popup-new-media .input-field-input', send: '.popup-new-media .btn-primary' },
   { ...page('Telegram Web A'), name: 'Telegram Web A: Send button (click)', send: '.main-button' },
+  { ...page('Google Chat'), name: 'Google Chat: Send message button', send: '[jsname=GBTyxb]' },
   { ...page('Telegram Web A'), name: 'Telegram Web A: attachment caption modal, Send acts on mousedown',
     editor: '#editable-message-text-modal', send: '.AttachmentModal button' },
   // custom: the site rule comes from the page above.

@@ -57,6 +57,9 @@ const PLATFORM_RULES = [
   { testHost: /^teams\.live\.com$/,             sendMode: 'enter', _builtin: true }, // teams.live.com/v2/
   { testHost: /^web\.telegram\.org$/,           sendMode: 'enter', _builtin: true }, // web.telegram.org
   { testHost: /^web\.whatsapp\.com$/,           sendMode: 'enter', _builtin: true }, // web.whatsapp.com
+  // Enter sends, Shift+Enter is a newline; 'auto' also counts Ctrl/Cmd+Enter as a send. Also the
+  // Chat frames inside Gmail, which load from chat.google.com.
+  { testHost: /^chat\.google\.com$/,           sendMode: 'auto',  _builtin: true }, // chat.google.com
 
   // ── OWA / Exchange — Ctrl/Cmd+Enter sends ────────────────────────────────
   { testPath: /\/owa\//,                        sendMode: 'ctrl',  _builtin: true }, // */owa/* (Outlook Web App)
@@ -105,13 +108,14 @@ function getContextUrl() {
   return null;
 }
 
+// The parent's bridge takes messages from its own origin only, so a frame it cannot reach (a
+// cross-origin app such as Google Chat inside Gmail) gets null and sends by itself.
 function getParentOrigin() {
   try {
     const origin = window.parent?.location?.origin;
     if (origin && origin !== 'null') return origin;
   } catch {}
-  const contextUrl = getContextUrl();
-  return contextUrl?.origin || null;
+  return null;
 }
 
 function getActivePlatformRule() {
@@ -770,10 +774,10 @@ function retriggerSend() {
   } else if (button) {
     pressButton(button);
   } else if (editor && keyEvent) {
-    if (window !== window.top) {
-      // Inside an iframe — ask the parent frame to re-trigger (it owns the send button)
-      const parentOrigin = getParentOrigin();
-      if (parentOrigin) window.parent.postMessage({ __secnote: 'retriggerSend', keyEvent }, parentOrigin);
+    const parentOrigin = window !== window.top ? getParentOrigin() : null;
+    if (parentOrigin) {
+      // An editor frame of the page: ask the parent frame to re-trigger (it owns the send button)
+      window.parent.postMessage({ __secnote: 'retriggerSend', keyEvent }, parentOrigin);
     } else {
       // Prefer clicking the send button — synthetic KeyboardEvents have isTrusted=false and
       // frameworks like Discord's Slate plugin reject them for the send action. A programmatic

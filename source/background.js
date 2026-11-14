@@ -40,6 +40,7 @@ const BUILTIN_CONTENT_SCRIPT_MATCHES = [
   'https://teams.live.com/*',
   'https://web.whatsapp.com/*',
   'https://mail.google.com/*',
+  'https://chat.google.com/*',
   'https://*/owa/*',
   'https://*/*/owa/*',
 ];
