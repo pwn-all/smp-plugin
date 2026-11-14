@@ -216,11 +216,9 @@ const SERVICES = [
   {
     // mail.google.com compose window as Gmail renders it (no user data): To and Subject in one
     // <form>, the body in a table after it next to a hidden plain-text <textarea>, and goog.ui
-    // buttons that act on mouseup after a mousedown on them, never on click. Gmail is not a
-    // built-in platform; users add it as a custom site.
-    name: 'Custom: Gmail compose, Send acts on mouseup',
+    // buttons that act on mouseup after a mousedown on them, never on click. Built in: no custom rule.
+    name: 'Gmail compose, Send acts on mouseup',
     url: 'https://mail.google.com/mail/u/0/#inbox?compose=new',
-    custom: { pattern: '*://mail.google.com/**', inputType: 'div', inputSelector: '' },
     body: `<form role="search"><input name="q" placeholder="Search mail" aria-label="Search mail" aria-haspopup="true" autocomplete="off"></form>
       <div class="nH Hd" role="dialog"><div role="region" aria-label="New Message">
         <form class="bAs" method="POST" enctype="multipart/form-data">
@@ -518,7 +516,7 @@ SERVICES.push(
   { ...page('Telegram Web A'), name: 'Telegram Web A: attachment caption modal, Send acts on mousedown',
     editor: '#editable-message-text-modal', send: '.AttachmentModal button' },
   // custom: the site rule comes from the page above.
-  { ...page('Custom: Gmail'), custom: undefined, name: 'Custom: Gmail compose, Ctrl+Enter from the Subject line', send: 'ctrl+enter' },
+  { ...page('Gmail compose'), name: 'Gmail compose, Ctrl+Enter from the Subject line', send: 'ctrl+enter' },
   { ...page('Custom: Proton'), custom: undefined, name: 'Custom: Proton Mail: Ctrl+Enter in the body (re-dispatched on the iframe)',
     fields: undefined, send: 'ctrl+enter' },
   { ...page('Custom: VK'), custom: undefined, name: 'Custom: VK Messenger: Send button (records voice while empty)', send: '[data-testid=vkme_composer_send]' },

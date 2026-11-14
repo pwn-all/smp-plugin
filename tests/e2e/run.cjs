@@ -398,7 +398,7 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
       assert.equal(await page.evaluate(() => window.__opened), 'voice message');
       await typeInto(page, '[type=search]', query);
     }],
-    ['Custom: Gmail compose, Send', 'mail.google.com', async page => {
+    ['Gmail compose, Send', 'mail.google.com', async page => {
       await typeInto(page, '.Am.editable', query);
       await page.click('[aria-label="More send options"]');
       assert.equal(await page.evaluate(() => window.__opened), 'More send options');

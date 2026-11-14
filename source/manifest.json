@@ -24,7 +24,8 @@
         "https://discord.com/*",
         "https://web.telegram.org/*",
         "https://teams.live.com/*",
-        "https://web.whatsapp.com/*"
+        "https://web.whatsapp.com/*",
+        "https://mail.google.com/*"
       ],
       "js": ["interceptor.js"],
       "run_at": "document_start",
@@ -39,7 +40,8 @@
         "https://discord.com/*",
         "https://web.telegram.org/*",
         "https://teams.live.com/*",
-        "https://web.whatsapp.com/*"
+        "https://web.whatsapp.com/*",
+        "https://mail.google.com/*"
       ],
       "js": ["dist/secretDetector.js", "bridge.js"],
       "css": ["content.css"],

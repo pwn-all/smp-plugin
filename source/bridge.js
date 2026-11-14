@@ -60,6 +60,10 @@ const PLATFORM_RULES = [
 
   // ── OWA / Exchange — Ctrl/Cmd+Enter sends ────────────────────────────────
   { testPath: /\/owa\//,                        sendMode: 'ctrl',  _builtin: true }, // */owa/* (Outlook Web App)
+
+  // ── Gmail — 'auto': the compose window has a Subject field, so Ctrl/Cmd+Enter or Send sends
+  // the mail; any other editor there (Google Chat) sends on Enter.
+  { testHost: /^mail\.google\.com$/,           sendMode: 'auto',  _builtin: true }, // mail.google.com
 ];
 
 function matchUrlPattern(pattern, url) {
