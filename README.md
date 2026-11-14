@@ -209,7 +209,7 @@ The extension never reads cookies, browsing history, or any content beyond the t
 | Statistical detection | on | Entropy-based detection for secrets without a named pattern |
 | Sensitivity | medium | Entropy threshold — low: 4.0 bit, medium: 3.5 bit, high: 3.0 bit |
 | Enabled patterns | all | Toggle individual detection rules |
-| Custom sites | none | URL glob + CSS selector for additional sites. On a custom site Enter and Ctrl/Cmd+Enter count as Send and Shift+Enter as a new line, in a `<textarea>` too; while the message holds a secret, a newline-only Enter opens the dialog as well |
+| Custom sites | none | URL glob + CSS selector for additional sites. On a custom site Enter and Ctrl/Cmd+Enter count as Send and Shift+Enter as a new line, in a `<textarea>` too; while the message holds a secret, a newline-only Enter opens the dialog as well. Buttons labelled Send, Submit, Post, Reply, Publish or Comment count as Send. Secrets are replaced in the editor's own model (what the site sends), not only on screen; tested with Slate, Lexical, Quill, ProseMirror, CKEditor 5, Draft.js, Trix, TinyMCE and plain `<textarea>` forms (`npm run test:live`) |
 
 ---
 
@@ -228,6 +228,7 @@ npm install
 npx playwright install chromium
 npm test           # detector corpus, protocol rules, Argon2id vector, live SecNote round trips
 npm run test:e2e   # the extension in Chromium against a live SecNote server
+npm run test:live  # opt-in, needs the network: public editor demos and test forms
 ```
 
 `npm run test:e2e` serves mock chat apps under the real hostnames (Slack, Discord with its message edit box and server search, Telegram Web K and A with their photo caption dialogs, Teams, WhatsApp Web, Outlook `/owa/` with To and Subject), account and sign-in forms (Discord password change, Telegram 2FA password with "show password") and a settings form with e-mail, phone, password, API key, webhook secret and one-time-code fields, and as custom sites (Mattermost-style textarea, ProseMirror prompt, Lexical, a Gmail compose window under `mail.google.com` whose buttons act on mouseup, a forum `<form>`, an iframe composer, a keystroke-model editor). Each one is built on the editor engine the real app uses (Quill, Slate, CKEditor 5, Lexical, RoosterJS, ProseMirror, React). The test captures what actually leaves the page (fetch, XHR, WebSocket, worker, form post) and checks that no raw secret is in it, that the app's own editor model holds none either (not only the network fallback hiding it), that the text is not duplicated, and that the SecNote link in it opens to the original secrets. `ONLY=<name>` runs a subset, `HEADED=1` shows the browser.

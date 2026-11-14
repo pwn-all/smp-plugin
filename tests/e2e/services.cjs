@@ -251,6 +251,45 @@ const SERVICES = [
       to: document.querySelector('[aria-label="To recipients"]').value, subject: document.querySelector('[name=subjectbox]').value, body: text }) }),
   },
   {
+    // Help desks and CMSs embed CKEditor 5 and often send with a type=button labelled Submit
+    // that posts editor.getData() with fetch, so no form submit event follows.
+    name: 'Custom: CKEditor 5 help-desk reply, "Submit" button (type=button)',
+    url: 'https://support.desk.test/tickets/42',
+    custom: { pattern: '*://support.desk.test/**', inputType: 'div', inputSelector: '' },
+    body: '<form class="reply"><div id="composer"></div><button type="button" class="btn-primary">Submit</button></form>',
+    script: `const ed = await SMPEditors.ckeditor(document.getElementById('composer'), { onEnter: () => {} });
+      document.querySelector('.reply button').onclick = () => __send(ed.getText());`,
+    editor: '.ck-editor__editable',
+    send: '.reply button',
+    transport: fetchJson('/api/tickets/42/replies'),
+  },
+  {
+    // Quill outside Slack (comment boxes, CRMs): it drops markup appended to its root, so the
+    // SecNote line has to go through its model too.
+    name: 'Custom: Quill comment box on another site',
+    url: 'https://crm.quill.test/deals/7',
+    custom: { pattern: '*://crm.quill.test/**', inputType: 'div', inputSelector: '' },
+    body: '<div class="comment"><div id="composer"></div><button type="button" aria-label="Send comment">Send</button></div>',
+    script: `const ed = SMPEditors.quill(document.getElementById('composer'), { onEnter: () => __send(ed.getText()) });
+      document.querySelector('.comment button').onclick = () => __send(ed.getText());`,
+    editor: '.ql-editor',
+    send: '.comment button',
+    transport: fetchJson('/api/deals/7/comments'),
+  },
+  {
+    // Chat widgets that send on keypress (React onKeyPress, e.g. chatscope's MessageInput) and
+    // have no labelled Send button: the replay after Secure & Send must be a whole keystroke.
+    name: 'Custom: chat widget that sends on keypress',
+    url: 'https://widget.chat.test/support',
+    custom: { pattern: '*://widget.chat.test/**', inputType: 'div', inputSelector: '' },
+    body: '<div class="cs-message-input"><div class="cs-message-input__content-editor" contenteditable="true"></div><button class="cs-button cs-button--send"></button></div>',
+    script: `const el = document.querySelector('.cs-message-input__content-editor');
+      el.addEventListener('keypress', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); __send(el.innerText); el.textContent = ''; } });`,
+    editor: '.cs-message-input__content-editor',
+    send: 'enter',
+    transport: fetchJson('/api/support/messages'),
+  },
+  {
     name: 'Custom: classic forum <form method=post> with textarea',
     url: 'https://forum.board.test/t/42/reply',
     custom: { pattern: '*://forum.board.test/**', inputType: 'textarea', inputSelector: 'textarea[name=message]' },

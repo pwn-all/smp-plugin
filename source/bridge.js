@@ -212,6 +212,12 @@ function isTelegramEditor(editor) {
   return cls.includes('input-message-input') || el.hasAttribute('data-peer-id');
 }
 
+// CKEditor 5 and Draft.js (X/Twitter, many CMSs) render from their own model and take a paste
+// over their selection as one model change; DOM edits never reach the text they send.
+function isPasteModelEditor(editor) {
+  return isTeamsEditor(editor) || !!editor?.matches?.('.ck-editor__editable, .public-DraftEditor-content');
+}
+
 function isTeamsEditor(editor) {
   const el = resolveEditorElement(editor);
   if (!el || !isTeamsHost() || !el.isContentEditable) return false;
@@ -503,7 +509,11 @@ function isSendButton(el) {
   const text = target.matches('button,[role="button"]') ? (target.textContent || '').trim().slice(0, 40) : '';
   const label = (target.getAttribute('aria-label') || target.getAttribute('title') || target.getAttribute('data-tooltip') || text).toLowerCase();
   // "send" must appear but not as "send a/an <noun>" (e.g. "Send a gift", "Send an image")
-  return /\bsend\b|^отправить/.test(label) && !/\bsend\s+an?\s/i.test(label);
+  if (/\bsend\b|^отправить/.test(label) && !/\bsend\s+an?\s/i.test(label)) return true;
+  // Forms and comment boxes on custom sites label it Submit, Post, Reply…, often on a
+  // type=button that sends with fetch, so no submit event follows.
+  const rule = getActivePlatformRule();
+  return !!rule && !rule._builtin && /^(?:submit|post|reply|publish|comment)\b|^(?:опубликовать|ответить)/.test(label);
 }
 
 // ─── State ────────────────────────────────────────────────────────────────────
@@ -714,15 +724,15 @@ function retriggerSend() {
       if (btn) {
         pressButton(btn);
       } else {
+        // The whole keystroke: some composers send on keypress (React onKeyPress, chatscope) or
+        // check keyCode/which === 13 (jQuery-era apps).
         skipNext = true;
-        editor.dispatchEvent(new KeyboardEvent('keydown', {
-          key:      keyEvent.key,
-          ctrlKey:  keyEvent.ctrlKey,
-          metaKey:  keyEvent.metaKey,
-          shiftKey: keyEvent.shiftKey,
-          bubbles:  true,
-          cancelable: true,
-        }));
+        const init = { key: keyEvent.key, code: 'Enter', keyCode: 13, which: 13, ctrlKey: keyEvent.ctrlKey,
+          metaKey: keyEvent.metaKey, shiftKey: keyEvent.shiftKey, bubbles: true, cancelable: true };
+        if (editor.dispatchEvent(new KeyboardEvent('keydown', init))) {
+          editor.dispatchEvent(new KeyboardEvent('keypress', { ...init, charCode: 13 }));
+        }
+        editor.dispatchEvent(new KeyboardEvent('keyup', init));
       }
       queueMicrotask(() => { if (skipNext) skipNext = false; });
     }
@@ -1375,7 +1385,7 @@ function replaceContentEditableText(editor, text, numberedSecrets = []) {
     return !hasUnprotectedSecrets(editor, numberedSecrets);
   }
 
-  if (isTeamsEditor(editor)) {
+  if (isPasteModelEditor(editor)) {
     dispatchModelReplacementEvents(editor, text);
     if (getEditorText(editor).includes('{SC:')) return !hasUnprotectedSecrets(editor, numberedSecrets);
     selectEditorContents(editor);
@@ -1444,8 +1454,9 @@ function applyBundleToEditor(editor, numberedSecrets, url) {
     editor.getAttribute('data-lexical-editor') === 'true' ||
     isWhatsAppEditor(editor) ||
     isSlackEditor(editor) ||
+    editor.matches('.ql-editor') || // Quill on any site drops a <div> appended to its root
     isTelegramEditor(editor) ||
-    isTeamsEditor(editor);
+    isPasteModelEditor(editor);
   if (isModelDrivenChatEditor) {
     const replaced = replaceContentEditableText(editor, applyBundleToText(getEditorText(editor), numberedSecrets, url, editor), numberedSecrets);
     updateDiscordEditorSensitivity(editor);

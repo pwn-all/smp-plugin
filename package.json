@@ -5,7 +5,8 @@
   "description": "Test harness for the SMP extension in source/. The extension itself has no build step or runtime dependencies.",
   "scripts": {
     "test": "node --test tests/*.test.cjs",
-    "test:e2e": "node tests/e2e/run.cjs"
+    "test:e2e": "node tests/e2e/run.cjs",
+    "test:live": "node tests/live/run.cjs"
   },
   "devDependencies": {
     "@lexical/plain-text": "0.53.0",

@@ -229,6 +229,7 @@ for (const svc of SERVICES.filter(only)) {
         for (const secret of Object.values(SECRETS)) {
           assert.ok(!model.includes(secret), `${svc.name}: the editor's model still holds a raw secret; only the network fallback hid it:\n${model}`);
         }
+        assert.match(model, LINK_RE, `${svc.name}: the SecNote link is missing from the editor's model; only the network fallback added it:\n${model}`);
       }
       assert.equal(payloads.length, 1, `${svc.name}: expected one send, got ${payloads.length}:\n${raw}`);
       const all = raw.includes('%3A%2F%2F') ? decodeURIComponent(raw.replace(/\+/g, ' ')) : raw; // form-encoded bodies
