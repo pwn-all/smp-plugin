@@ -637,7 +637,7 @@ var SecNoteSecretDetector = (() => {
       priority: 75,
       keyword: true,
       // sshpass -p VAL, redis-cli … -a VAL, curl … -u user:VAL
-      regex: /(?:\bsshpass[ \t]+-p[ \t]*|\bredis-cli\b[^\r\n]*?[ \t]-a[ \t]+|\bcurl\b[^\r\n]*?[ \t](?:-u|--user)[ \t]+["'`]?[^\s:"'`]+:)["'`]?([^\s"'`]{4,256})/gm,
+      regex: /(?:\bsshpass[ \t]+-p[ \t]*|\bredis-cli\b[^\r\n]{0,200}?[ \t]-a[ \t]+|\bcurl\b[^\r\n]{0,400}?[ \t](?:-u|--user)[ \t]+["'`]?[^\s:"'`]+:)["'`]?([^\s"'`]{4,256})/gm,
       valueGroup: 1,
       minEntropy: 2.5,
       baseConfidence: 0.8,
@@ -1125,7 +1125,7 @@ var SecNoteSecretDetector = (() => {
   };
   // A label glued to a token ("DB_PASSWORD=…", "admin:…" of curl -u, "密码：…") is not part of the
   // secret. The label has to read as a word; otherwise ("j=GMf*zz…") the "=" belongs to the token.
-  var GLUED_LABEL_RE = /^(\p{Ll}{3,40}|\p{Lu}[\p{Ll}]{2,39}|(?=[\p{Lu}\d_]{3})[\p{Lu}\d_]*\p{Lu}[\p{Lu}\d_]*|[\p{Lo}]{1,20})[=:：](?!\/\/)(.+)$/u;
+  var GLUED_LABEL_RE = /^(\p{Ll}{3,40}|\p{Lu}[\p{Ll}]{2,39}|(?=[\p{Lu}\d_]{0,39}\p{Lu})[\p{Lu}\d_]{3,40}|[\p{Lo}]{1,20})[=:：](?!\/\/)(.+)$/u;
   function scoreStatToken(text, token, start, isUrlValue, o) {
     if (token.length < 8) return null;
     if (isPlaceholder(token) || isStatExcluded(token) || isOrdinaryShape(token) || isWordyIdentifier(token)) return null;

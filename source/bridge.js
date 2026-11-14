@@ -141,9 +141,13 @@ function getActivePlatformRule() {
   if (!custom || !custom.length) return null;
 
   const url = contextUrl?.href || location.href;
+  // Rules added by right-click name the host without a port ("*://chat.corp.example/**"), and the
+  // registered scripts run on every port of it: match the URL without its port too.
+  let urlWithoutPort = url;
+  try { const u = new URL(url); if (u.port) { u.port = ''; urlWithoutPort = u.href; } } catch {}
   for (const rule of custom) {
     if (rule.enabled === false) continue;
-    if (!rule.pattern || !matchUrlPattern(rule.pattern, url)) continue;
+    if (!rule.pattern || !(matchUrlPattern(rule.pattern, url) || matchUrlPattern(rule.pattern, urlWithoutPort))) continue;
     return {
       sendMode: 'auto',
       inputType:     rule.inputType     || 'div',
@@ -591,7 +595,6 @@ let pendingSend       = null;  // { editor, button|null, keyEvent|null, form|nul
 let scanInProgress    = false; // block concurrent scan/replace cycles
 let settings          = null;  // cached settings
 let lastFocusedEditor = null;  // last editor that had focus — fallback for button clicks
-let frameDelegate     = null;  // { button, giveUpTimer } — active cross-frame delegation
 let allowNextUserSend = null;  // { editor, text, expiresAt } — one real send after manual replay fallback
 const pendingLexicalReplacements = new Map();
 const checkedSendEvents = new WeakSet();
@@ -613,6 +616,12 @@ function getEditorSecrets(editor) {
   const text = getEditorText(editor);
   if (!text || !text.trim()) return [];
   return findSecrets(maskSecNoteFooter(text), settings?.enabledPatterns, settings);
+}
+
+function editorWithSecretsInSameOriginFrames() {
+  return pickEditorWithSecrets([...document.querySelectorAll('iframe')].flatMap(f => {
+    try { return [...(f.contentDocument?.querySelectorAll(getActiveEditorQuery()) || [])]; } catch { return []; }
+  }));
 }
 
 function pickEditorWithSecrets(nodes) {
@@ -660,27 +669,33 @@ function markNextUserSend(editor) {
   }
 }
 
-function consumeAllowedUserSend(editor) {
+// The user's re-send after "Secure & Send" passes only while the composer still holds what was
+// secured: a secret typed meanwhile is scanned like any other.
+function allowedUserSendMatches(editor) {
   if (!allowNextUserSend) return false;
   const { editor: allowedEditor, text, expiresAt } = allowNextUserSend;
+  if (editor !== allowedEditor || !allowedEditor.isConnected || Date.now() > expiresAt) return false;
+  const currentText = getEditorText(editor);
+  // Slate/React may revert our {SC:} replacement after we stored the text.
+  // When that happens the stored text has our placeholders but the editor reverted —
+  // the fetch interceptor (pendingFetchReplace) protects the outgoing payload, so allow through.
+  return currentText === text || (text.includes('{SC:') && !currentText.includes('{SC:'));
+}
+
+function consumeAllowedUserSend(editor) {
+  if (!allowNextUserSend) return false;
+  const { editor: allowedEditor, expiresAt } = allowNextUserSend;
   if (!allowedEditor?.isConnected || Date.now() > expiresAt) {
     allowNextUserSend = null;
     return false;
   }
   if (editor !== allowedEditor) return false;
-  const currentText = getEditorText(editor);
-  const isMatch = currentText === text;
-  // Slate/React may revert our {SC:} replacement after we stored the text.
-  // When that happens the stored text has our placeholders but the editor reverted —
-  // the fetch interceptor (pendingFetchReplace) protects the outgoing payload, so allow through.
-  const isSlateRevert = text.includes('{SC:') && !currentText.includes('{SC:');
-  if (!isMatch && !isSlateRevert) {
-    allowNextUserSend = null;
-    return false;
-  }
+  const ok = allowedUserSendMatches(editor);
+  // The page-world interceptor holds its own one-time pass; a changed text withdraws it too.
+  if (!ok) delete editor.dataset.secnoteAllowSendOnce;
   allowNextUserSend = null;
-  hideManualSendHint();
-  return true;
+  if (ok) hideManualSendHint();
+  return ok;
 }
 
 function shouldUseManualSendFallback({ editor }) {
@@ -831,60 +846,6 @@ window.addEventListener('message', async e => {
   }
 
   if (!e.data?.__secnote) return;
-
-  // ── Parent → iframe: scan your editor ──────────────────────────────────────
-  if (e.data.__secnote === 'scanEditor' && window !== window.top) {
-    const editor = lastFocusedEditor ||
-      pickBestEditor(document.querySelectorAll(getActiveEditorQuery())) ||
-      resolveEditorElement(deepActiveElement());
-    if (!editor) {
-      e.source.postMessage({ __secnote: 'scanDone', handled: false }, e.origin);
-      return;
-    }
-    const text = getEditorText(editor);
-    const secrets = findSecrets(maskSecNoteFooter(text), e.data.enabledPatterns, e.data.statSettings);
-    if (!secrets.length) {
-      e.source.postMessage({ __secnote: 'scanDone', handled: true, clean: true }, e.origin);
-      return;
-    }
-    if (e.data.autoReplace) {
-      const { numbered, bundleText } = buildBundle(secrets, text);
-      const resp = await secureOne(bundleText, e.data.ttl);
-      if (resp?.success) {
-        const replaced = await applyBundleToEditorAsync(editor, numbered, resp.url);
-        e.source.postMessage({ __secnote: 'scanDone', handled: true, replaced }, e.origin);
-      } else {
-        e.source.postMessage({ __secnote: 'scanDone', handled: false }, e.origin);
-      }
-    } else {
-      // Prefer the parent document for full-page coverage, but fall back to the
-      // iframe document when the parent is cross-origin.
-      let targetDoc = document;
-      try {
-        if (window.parent?.document) targetDoc = window.parent.document;
-      } catch {}
-      showModal(secrets, editor, targetDoc);
-      // modal calls retriggerSend which posts retriggerSend to parent
-    }
-    return;
-  }
-
-  // ── Iframe → parent: scan finished, re-click the button ────────────────────
-  if (e.data.__secnote === 'scanDone' && window === window.top) {
-    if (!frameDelegate) return;
-    clearTimeout(frameDelegate.giveUpTimer);
-    const { button } = frameDelegate;
-    frameDelegate = null;
-    hideButtonProgress();
-    scanInProgress = false;
-    pendingSend = null;
-    if (e.data.clean || e.data.replaced) pressButton(button);
-    // If the child frame could not inspect/secure the composer, fail closed.
-    if (!e.data.handled) {
-      showManualSendHint(null, 'Could not inspect iframe composer. Message not sent.');
-    }
-    return;
-  }
 
   // ── Iframe → parent: re-trigger send (after modal confirm or Ctrl+Enter) ───
   if (e.data.__secnote === 'retriggerSend' && window === window.top) {
@@ -1157,7 +1118,10 @@ function showModal(secrets, editor, targetDoc = document) {
     retriggerSend();
   });
 
-  secureBtn.addEventListener('click', async () => {
+  // Only the user may create notes: the dialog's shadow root is open to the page, and a script
+  // there could click Secure itself and read the server address from the inserted link.
+  secureBtn.addEventListener('click', async e => {
+    if (!e.isTrusted) return;
     const selectedIndices = checkboxes.reduce((acc, cb, i) => {
       if (cb.checked) acc.push(i);
       return acc;
@@ -1908,61 +1872,22 @@ function handleSendButtonPress(e) {
   if (!isSendButton(target)) return;
 
   const button = buttonOf(target);
-  const editor = composerEditorWithSecrets(findEditorNearButton(target), button);
+  // No composer next to the button: one in a same-origin child frame may hold the secret (it is
+  // read directly; frames of other origins guard their own composers). If none does, the button
+  // has no message behind it ("Send feedback", LinkedIn's "Send without a note") and works as usual.
+  const editor = composerEditorWithSecrets(findEditorNearButton(target), button) || editorWithSecretsInSameOriginFrames();
 
   if (editor) {
-    // After "Secure & Send" on Discord (manual re-send path), allowNextUserSend is set.
-    // The click is the user's re-send — let it through without re-scanning.
-    if (allowNextUserSend?.editor === editor && Date.now() < allowNextUserSend.expiresAt) {
-      if (isClick) { allowNextUserSend = null; hideManualSendHint(); }
-      return;
-    }
+    // After "Secure & Send" on Discord (manual re-send path), allowNextUserSend is set: the
+    // user's re-send goes through if the text is still what was secured (checked on every event of
+    // the press, used up by its click).
+    if (allowNextUserSend?.editor === editor && (isClick ? consumeAllowedUserSend(editor) : allowedUserSendMatches(editor))) return;
     const secrets = getEditorSecrets(editor);
     if (secrets.length === 0) return;
     e.stopImmediatePropagation();
     e.preventDefault();
     if (isClick) triggerScan(editor, button, null, null, null, secrets);
-    return;
   }
-
-  // Editor not found in this frame — delegate to all accessible child frames.
-  const childFrames = [...document.querySelectorAll('iframe')]
-    .map(f => { try { return f.contentWindow; } catch { return null; } })
-    .filter(Boolean);
-  if (!childFrames.length) return;
-
-  e.stopImmediatePropagation();
-  e.preventDefault();
-  if (!isClick) return; // the click asks the frames; a clean or secured reply presses the button again
-  scanInProgress = true;
-  showButtonProgress(button);
-  pendingSend = { editor: null, button, keyEvent: null, form: null };
-
-  // Safety valve: if no iframe replies within 4 s, fail closed.
-  const giveUpTimer = setTimeout(() => {
-    hideButtonProgress();
-    scanInProgress = false;
-    pendingSend = null;
-    frameDelegate = null;
-    showManualSendHint(null, 'Could not inspect iframe composer. Message not sent.');
-  }, 4000);
-
-  frameDelegate = { button, giveUpTimer };
-
-  const msg = {
-    __secnote: 'scanEditor',
-    ttl: settings?.ttl,
-    autoReplace: settings?.autoReplace ?? false,
-    enabledPatterns: settings?.enabledPatterns ?? null,
-    statSettings: {
-      statEnabled:     settings?.statEnabled,
-      statSensitivity: settings?.statSensitivity,
-    },
-  };
-  childFrames.forEach(w => {
-    try { w.postMessage(msg, window.origin); }
-    catch {}
-  });
 }
 
 for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {

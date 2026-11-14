@@ -848,7 +848,22 @@ async function createSecureNote(text, rawApiEndpoint, ttl, pinPubkey = true) {
   return buildShareUrl(apiEndpoint, result.nid, toB64u(keyBytes), pubkeyB64, pinPubkey);
 }
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+// Actions only the extension's own pages (settings, popup) may ask for. Content scripts run in
+// pages the extension does not control (any /owa/ path, custom sites), and a compromised page
+// renderer must not change the trusted server key, the sites, or make the worker fetch an
+// arbitrary address. Content scripts need secureText, getSettings and getIcon only.
+const EXTENSION_PAGE_ACTIONS = new Set(['testEndpoint', 'trustPubkey', 'getTrustedKeys', 'removeTrustedKey', 'addCustomSite', 'refreshContentScripts']);
+
+function isExtensionPageSender(sender) {
+  return typeof sender?.url === 'string' && sender.url.startsWith(chrome.runtime.getURL('')) && sender.id === chrome.runtime.id;
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (EXTENSION_PAGE_ACTIONS.has(msg?.action) && !isExtensionPageSender(sender)) {
+    sendResponse({ success: false, error: 'not allowed from this context' });
+    return false;
+  }
+
   if (msg?.action === 'secureText') {
     (async () => {
       try {
