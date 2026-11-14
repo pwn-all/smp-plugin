@@ -60,6 +60,11 @@ const PLATFORM_RULES = [
   // Enter sends, Shift+Enter is a newline; 'auto' also counts Ctrl/Cmd+Enter as a send. Also the
   // Chat frames inside Gmail, which load from chat.google.com.
   { testHost: /^chat\.google\.com$/,           sendMode: 'auto',  _builtin: true }, // chat.google.com
+  // LinkedIn messaging only (thread page and chat bubbles), not posts or comments. Its send mode
+  // is an account setting (default: Enter is a newline, Send sends) not reliably in the DOM, so
+  // 'auto' treats Enter as a send: a newline after a secret opens the dialog, which secures the
+  // text in place and leaves the send to the user. Guessing "newline" would leak.
+  { testHost: /^www\.linkedin\.com$/, inputSelector: '.msg-form__contenteditable', sendMode: 'auto', _builtin: true },
 
   // ── OWA / Exchange — Ctrl/Cmd+Enter sends ────────────────────────────────
   { testPath: /\/owa\//,                        sendMode: 'ctrl',  _builtin: true }, // */owa/* (Outlook Web App)
@@ -67,6 +72,8 @@ const PLATFORM_RULES = [
   // ── Gmail — 'auto': the compose window has a Subject field, so Ctrl/Cmd+Enter or Send sends
   // the mail; any other editor there (Google Chat) sends on Enter.
   { testHost: /^mail\.google\.com$/,           sendMode: 'auto',  _builtin: true }, // mail.google.com
+  // Proton Mail: RoosterJS in a sandboxed about:blank iframe next to the Subject field.
+  { testHost: /^mail\.proton\.me$/,            sendMode: 'auto',  _builtin: true }, // mail.proton.me
 ];
 
 function matchUrlPattern(pattern, url) {
@@ -354,11 +361,11 @@ function isPersonalInfoField(el) {
     CREDENTIAL_FIELD_RE.test(hay.replace(/([a-z\d])([A-Z])/g, '$1 $2').replace(/_/g, ' '));
 }
 
-// Returns the CSS selector that custom-site rules require editors to match, or null
-// when on a built-in platform (no restriction beyond the platform-specific checks).
+// Returns the CSS selector the active rule requires editors to match (custom sites, LinkedIn),
+// or null when any editor on the site counts.
 function getActiveCustomEditorSelector() {
   const rule = getActivePlatformRule();
-  if (!rule || rule._builtin) return null;
+  if (!rule) return null;
   const sel = (rule.inputSelector || '').trim();
   return sel || null;
 }

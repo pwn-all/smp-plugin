@@ -385,6 +385,12 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
       await typeInto(page, '#search [data-slate-editor]', query);
     }],
     ['Telegram Web A (ProseMirror', 'web.telegram.org', page => typeInto(page, '#telegram-search-input', query)],
+    // LinkedIn is guarded in its message composers only, not in comment or post editors.
+    ['LinkedIn messaging', 'www.linkedin.com', async page => {
+      await typeInto(page, '.comments-comment-box__form .ql-editor', query);
+      await page.keyboard.press('Enter');
+      await page.click('.comments-comment-box__submit-button');
+    }, 'none'],
     // A message-list link whose text mentions "send" is not a Send button.
     ['Custom: webmail compose', 'webmail.snappy.test', async page => {
       await typeInto(page, '.squire-wysiwyg', query);
@@ -483,7 +489,7 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
 // "Press Enter to Send", so an Enter after a secret opens the dialog (a false alarm costs a click).
 // Secure must then leave a composer the user keeps typing in, and Send must send links only.
 (only({ name: 'linkedin' }) ? test : test.skip)('LinkedIn "Click Send": Enter after a secret secures in place, Send sends the links', async () => {
-  const svc = SERVICES.find(s => s.name.startsWith('Custom: LinkedIn'));
+  const svc = SERVICES.find(s => s.name.startsWith('LinkedIn messaging'));
   const host = new URL(svc.url).host;
   const { page, errors } = await openService({ ...svc, url: svc.url.replace('?enterSend', '') });
   try {

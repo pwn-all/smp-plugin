@@ -350,9 +350,8 @@ const SERVICES = [
     // Proton Mail (mail.proton.me) composer as its open-source WebClients renders it: RoosterJS in
     // a sandboxed iframe without src, driven by the page; Send outside the frame; the frame's key
     // events re-dispatched on the <iframe> element (useBubbleIframeEvents) for Ctrl+Enter.
-    name: 'Custom: Proton Mail composer (RoosterJS in a sandboxed iframe)',
+    name: 'Proton Mail composer (RoosterJS in a sandboxed iframe)',
     url: 'https://mail.proton.me/u/0/inbox',
-    custom: { pattern: '*://mail.proton.me/**', inputType: 'div', inputSelector: '' },
     body: `<div class="composer" data-testid="composer">
       <input id="to-composer-1" data-testid="composer:to" aria-label="To" autocomplete="off">
       <input id="subject-composer-1" data-testid="composer:subject" placeholder="Subject" autocomplete="off">
@@ -408,26 +407,33 @@ const SERVICES = [
     transport: text => fetch('/api.php?act=a_send', { method: 'POST', body: new URLSearchParams({ peer_id: '2000000001', msg: text }) }),
   },
   {
-    // LinkedIn messaging as linkedin.com renders it (structure only): an Ember contenteditable with a
-    // <p> per line whose text model (attributedTextManager) follows input events, a submit Send
-    // button disabled while empty, and the send-mode setting. pressEnterToSend defaults to false, so
-    // Enter is a newline unless the user turned on "Press Enter to Send" (?enterSend here).
-    name: 'Custom: LinkedIn messaging, "Press Enter to Send" on',
+    // www.linkedin.com/messaging as a Russian-language account renders it (no user data): the Ember
+    // composer with <p> lines, Send ("Отправить", disabled while empty) in the form, and the
+    // send-mode radios in a hovercard outside it. The text sent is LinkedIn's own model, kept from
+    // input events. pressEnterToSend defaults to false, so Enter is a newline unless the user
+    // turned on "Press Enter to Send" (?enterSend here).
+    name: 'LinkedIn messaging, "Press Enter to Send" on',
     url: 'https://www.linkedin.com/messaging/thread/2-MDAwMQ==/?enterSend',
-    custom: { pattern: '*://www.linkedin.com/**', inputType: 'div', inputSelector: '.msg-form__contenteditable' },
     body: `<form class="msg-form msg-form--thread-footer-feature"><div class="msg-form__msg-content-container msg-form__message-texteditor">
-        <div class="msg-form__contenteditable t-14 notranslate" contenteditable="true" role="textbox" dir="auto" aria-multiline="true"
-          aria-label="Write a message…"><p><br></p></div><div aria-hidden="true" class="msg-form__placeholder" data-placeholder="Write a message…"></div></div>
+        <div class="msg-form__contenteditable t-14 t-black--light t-normal flex-grow-1 full-height notranslate" contenteditable="true" role="textbox"
+          dir="auto" aria-multiline="true" aria-label="Напишите сообщение…"><p><br></p></div>
+        <div aria-hidden="true" class="msg-form__placeholder" data-placeholder="Напишите сообщение…"></div></div>
       <footer class="msg-form__footer"><div class="msg-form__left-actions"><input name="persist" value="true" type="hidden">
-        <button class="msg-form__footer-action" type="button" aria-label="Attach an image">+</button></div>
-        <div class="msg-form__right-actions"><button class="msg-form__send-button artdeco-button" disabled type="submit">Send</button>
-          <button class="msg-form__send-toggle" type="button" aria-label="Open send options">…</button>
-          <fieldset data-test-msg-ui-send-mode-toggle-presenter__hovercard><legend>Choose a send option</legend>
-            <input id="enter-to-send" name="send-settings" value="enterSend" type="radio"><label for="enter-to-send">Press Enter to Send</label>
-            <input id="click-to-send" name="send-settings" value="send" type="radio"><label for="click-to-send">Click Send</label></fieldset></div></footer></form>`,
+        <button class="msg-form__footer-action" type="button" aria-label="Прикрепить изображение">+</button>
+        <button class="msg-form__footer-action emoji-hoverable-trigger" type="button" aria-label="Открыть клавиатуру с эмодзи">:)</button></div>
+        <div class="msg-form__right-actions"><button class="msg-form__send-button artdeco-button artdeco-button--1" disabled type="submit">Отправить</button>
+          <button class="msg-form__send-toggle artdeco-button artdeco-button--circle" type="button" aria-expanded="false">
+            <span class="a11y-text">Открыть параметры отправки</span></button></div></footer></form>
+      <div class="artdeco-hoverable-content"><fieldset><legend>Choose a send option</legend>
+        <input id="enter-to-send-send-mode-toggle-presenter-ember1" name="send-settings-send-mode-toggle-presenter-ember1" value="enterSend"
+          data-test-msg-ui-send-mode-toggle-presenter__enter-to-send-input type="radio"><label for="enter-to-send-send-mode-toggle-presenter-ember1">Press Enter to Send</label>
+        <input id="click-to-send-send-mode-toggle-presenter-ember1" name="send-settings-send-mode-toggle-presenter-ember1" value="send"
+          data-test-msg-ui-send-mode-toggle-presenter__click-to-send-input type="radio"><label for="click-to-send-send-mode-toggle-presenter-ember1">Click Send</label></fieldset></div>
+      <div class="comments-comment-box__form"><div class="ql-editor" contenteditable="true" role="textbox" aria-label="Добавить комментарий…"></div>
+        <button class="comments-comment-box__submit-button artdeco-button" type="button">Комментировать</button></div>`,
     script: `const form = document.querySelector('.msg-form'), ed = form.querySelector('.msg-form__contenteditable');
       const btn = form.querySelector('.msg-form__send-button'), enterSend = location.search.includes('enterSend');
-      document.getElementById(enterSend ? 'enter-to-send' : 'click-to-send').checked = true;
+      document.querySelector(enterSend ? '[value=enterSend]' : '[value=send]').checked = true;
       let model = '';
       ed.addEventListener('input', () => {
         model = [...ed.childNodes].map(n => n.nodeType === 1 ? n.innerText.replace(/\\n$/, '') : n.textContent).join('\\n');
@@ -549,7 +555,7 @@ SERVICES.push(
     editor: '#editable-message-text-modal', send: '.AttachmentModal button' },
   // custom: the site rule comes from the page above.
   { ...page('Gmail compose'), name: 'Gmail compose, Ctrl+Enter from the Subject line', send: 'ctrl+enter' },
-  { ...page('Custom: Proton'), custom: undefined, name: 'Custom: Proton Mail: Ctrl+Enter in the body (re-dispatched on the iframe)',
+  { ...page('Proton Mail composer'), name: 'Proton Mail: Ctrl+Enter in the body (re-dispatched on the iframe)',
     fields: undefined, send: 'ctrl+enter' },
   { ...page('Custom: VK'), custom: undefined, name: 'Custom: VK Messenger: Send button (records voice while empty)', send: '[data-testid=vkme_composer_send]' },
 );

@@ -41,6 +41,8 @@ const BUILTIN_CONTENT_SCRIPT_MATCHES = [
   'https://web.whatsapp.com/*',
   'https://mail.google.com/*',
   'https://chat.google.com/*',
+  'https://www.linkedin.com/*',
+  'https://mail.proton.me/*',
   'https://*/owa/*',
   'https://*/*/owa/*',
 ];
