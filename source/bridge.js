@@ -1350,6 +1350,12 @@ async function replaceLexicalTextAsync(editor, text, numberedSecrets) {
   return isSecuredEditorText(editor, numberedSecrets);
 }
 
+// Discord's Slate textbox may lack data-slate-editor.
+function isSlateEditor(editor) {
+  return editor.hasAttribute('data-slate-editor') ||
+    (editor.getAttribute('role') === 'textbox' && (editor.className || '').toLowerCase().includes('slatetextarea'));
+}
+
 function replaceContentEditableText(editor, text, numberedSecrets = []) {
   const doc = editor.ownerDocument || document;
   const win = doc.defaultView || window;
@@ -1375,14 +1381,18 @@ function replaceContentEditableText(editor, text, numberedSecrets = []) {
     selectEditorContents(editor);
   }
 
-  // Detect Slate editors (Discord, Notion…).  Each execCommand call routes through
-  // Slate's own beforeinput handler, so the model is already up-to-date after the
-  // loop below.  Firing dispatchModelReplacementEvents afterwards would dispatch a
-  // second "insertReplacementText" beforeinput event that Slate interprets as a new
-  // insertion, causing the full replaced text to appear twice in the composer.
-  const isSlateEditor = editor.hasAttribute('data-slate-editor') ||
-    (editor.getAttribute('role') === 'textbox' &&
-     (editor.className || '').toLowerCase().includes('slatetextarea'));
+  // Slate (Discord, Notion…) keeps its own model, and Chromium fires no beforeinput for
+  // execCommand: the DOM showed the placeholders while Discord sent the raw text from the model,
+  // covered only by the network fallback. Slate's beforeinput handler replaces the event's target
+  // range in the model. Without targetRanges it writes at its own, possibly stale, caret instead:
+  // that appended the whole new text to the original ("text{SC:0001}text{SC:0001}").
+  if (isSlateEditor(editor)) {
+    editor.dispatchEvent(new win.InputEvent('beforeinput', {
+      bubbles: true, cancelable: true, composed: true, inputType: 'insertReplacementText', data: text,
+      targetRanges: [new win.StaticRange({ startContainer: editor, startOffset: 0, endContainer: editor, endOffset: editor.childNodes.length })],
+    }));
+    return !hasUnprotectedSecrets(editor, numberedSecrets); // re-checked after Slate renders
+  }
 
   let inserted = false;
   try {
@@ -1400,14 +1410,7 @@ function replaceContentEditableText(editor, text, numberedSecrets = []) {
     editor.textContent = text;
   }
 
-  if (isSlateEditor && inserted) {
-    // execCommand already updated Slate's internal model via its beforeinput
-    // handler on every call above.  Only fire the input event so that any
-    // outside listeners (e.g. React synthetic event system) see the change.
-    editor.dispatchEvent(new win.Event('input', { bubbles: true, composed: true }));
-  } else {
-    dispatchModelReplacementEvents(editor, text);
-  }
+  dispatchModelReplacementEvents(editor, text);
 
   return !hasUnprotectedSecrets(editor, numberedSecrets);
 }
@@ -1437,12 +1440,8 @@ function applyBundleToEditor(editor, numberedSecrets, url) {
   // data-slate-editor may be present with an empty value (falsy string) in newer
   // Slate builds, so check attribute presence rather than the dataset value.
   // Also cover Discord's Slate textbox which may lack the attribute entirely.
-  const isSlateEditor = editor.hasAttribute('data-slate-editor') ||
-    (editor.getAttribute('role') === 'textbox' &&
-     (editor.className || '').toLowerCase().includes('slatetextarea'));
-  const isLexicalEditor = editor.getAttribute('data-lexical-editor') === 'true';
-  const isModelDrivenChatEditor = isSlateEditor ||
-    isLexicalEditor ||
+  const isModelDrivenChatEditor = isSlateEditor(editor) ||
+    editor.getAttribute('data-lexical-editor') === 'true' ||
     isWhatsAppEditor(editor) ||
     isSlackEditor(editor) ||
     isTelegramEditor(editor) ||
@@ -1501,6 +1500,11 @@ async function applyBundleToEditorAsync(editor, numberedSecrets, url) {
       await new Promise(r => setTimeout(r, 0));
     }
     replaced = applyBundleToEditor(editor, numberedSecrets, url);
+    // Slate renders its model on a later frame; the DOM is then what the app sends.
+    for (let i = 0; !replaced && editor?.isContentEditable && isSlateEditor(editor) && i < 40; i++) {
+      await new Promise(r => setTimeout(r, 25));
+      replaced = !hasUnprotectedSecrets(editor, numberedSecrets);
+    }
   }
   if (!replaced) postFetchReplace([], ''); // disarm: the message is not sent
   return replaced;

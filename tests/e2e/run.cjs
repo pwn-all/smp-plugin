@@ -46,7 +46,9 @@ function pageHtml(svc) {
 <script src="/__smp_editors.js"></script>
 <script>
 const sendTo = ${svc.transport.toString()};
-window.__send = text => sendTo(String(text));
+// What the app took from its editor, before the network fallback could patch the request.
+window.__model = [];
+window.__send = text => { window.__model.push(String(text)); return sendTo(String(text)); };
 (async () => { ${svc.script} ; window.__ready = true; })().catch(e => { window.__error = String(e && e.stack || e); });
 </script></body></html>`;
 }
@@ -221,6 +223,13 @@ for (const svc of SERVICES.filter(only)) {
       assert.ok(payloads.length, `${svc.name}: nothing was sent after Secure & Send` +
         (await page.locator('#errorBox').count() ? `: ${await page.locator('#errorBox').textContent()}` : ''));
       const raw = assertNoRawSecrets(svc.name, payloads);
+      const model = await page.evaluate(() => window.__model?.join('\n') ?? null); // null: a form post navigated away
+      if (!svc.fallbackOnly && model !== null) {
+        assert.ok(model, `${svc.name}: the app never read its editor`);
+        for (const secret of Object.values(SECRETS)) {
+          assert.ok(!model.includes(secret), `${svc.name}: the editor's model still holds a raw secret; only the network fallback hid it:\n${model}`);
+        }
+      }
       assert.equal(payloads.length, 1, `${svc.name}: expected one send, got ${payloads.length}:\n${raw}`);
       const all = raw.includes('%3A%2F%2F') ? decodeURIComponent(raw.replace(/\+/g, ' ')) : raw; // form-encoded bodies
       assert.match(all, /\{SC:0001\}/, `${svc.name}: placeholder missing:\n${all}`);
@@ -336,6 +345,13 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
 (only({ name: 'search' }) ? test : test.skip)('search boxes and menu buttons next to a composer never open the dialog', async () => {
   const query = `password: ${SECRETS.password}`;
   const cases = [
+    ['Slack (Quill', 'app.slack.com', async page => {
+      await typeInto(page, '.ql-editor', query);
+      await page.click('[aria-label="Schedule for later"]');
+      assert.equal(await page.evaluate(() => window.__opened), 'Schedule for later');
+      await assertNoDialog(page, 'Slack');
+      await page.keyboard.press('Escape');
+    }, 'none'],
     ['Discord (Slate', 'discord.com', async page => {
       await typeInto(page, '#composer [data-slate-editor]', query);
       await page.click('[aria-label="Send a gift"]');
@@ -350,11 +366,12 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
       await typeInto(page, '[name=q]', query);
     }],
   ];
-  for (const [name, host, act] of cases) {
+  for (const [name, host, act, search = 'enter'] of cases) {
     const { page } = await openService(SERVICES.find(s => s.name.startsWith(name)));
     try {
       await act(page);
       await assertNoDialog(page, name);
+      if (search === 'none') continue; // no search box on this page
       const before = sent.length;
       await page.keyboard.press('Enter');
       const searched = await waitForSent(before, host, 5000);

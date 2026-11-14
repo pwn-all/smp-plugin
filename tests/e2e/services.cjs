@@ -16,15 +16,33 @@ const viaWorker = text => window.__worker.postMessage({
 
 const SERVICES = [
   {
+    // Layout as app.slack.com renders it: formatting toolbar, the Quill editor next to Quill's
+    // hidden clipboard contenteditable, and "Send now" (aria-disabled while empty) beside
+    // "Schedule for later", which opens a menu.
     name: 'Slack (Quill composer, multipart XHR)',
     url: 'https://app.slack.com/client/T0001/C0001',
-    body: `<div class="p-message_pane_input"><div id="composer"></div>
-      <button data-qa="texty_send_button" aria-label="Send now">Send</button></div>`,
+    body: `<div class="p-message_pane_input" data-qa="message_input_container"><div class="p-workspace__input" role="group" aria-label="composer">
+      <div role="toolbar" aria-label="Formatting"><button type="button" data-qa="bold-composer-button" aria-label="Bold">B</button>
+        <button type="button" data-qa="link-composer-button" aria-label="Link">L</button>
+        <button type="button" data-qa="code-block-composer-button" aria-label="Code block">C</button></div>
+      <div data-qa="message_input" data-message-input="true" class="c-texty_input_unstyled"></div>
+      <div role="toolbar" aria-label="Composer actions"><button type="button" data-qa="shortcuts_menu_trigger__Channel" aria-label="Attach" aria-haspopup="menu">+</button>
+        <button type="button" data-qa="texty_mention_button" aria-label="Mention someone">@</button>
+        <span class="c-wysiwyg_container__send_button--with_options">
+          <button type="button" data-qa="texty_send_button" aria-disabled="true" aria-label="Send now">Send</button>
+          <button type="button" data-qa="texty_send_options_button" aria-disabled="true" aria-label="Schedule for later" aria-haspopup="menu">v</button></span></div></div></div>`,
     // The channel name lands in the composer's aria-label.
-    script: `const ed = SMPEditors.quill(document.getElementById('composer'), { onEnter: () => __send(ed.getText()) });
-      Object.entries({ role: 'textbox', 'data-qa': 'texty_input', 'aria-label': 'Message #login-issues' })
+    script: `const input = document.querySelector('[data-qa=message_input]');
+      const ed = SMPEditors.quill(input, { onEnter: () => __send(ed.getText()) });
+      Object.entries({ role: 'textbox', 'data-qa': 'texty_input', 'aria-label': 'Message #login-issues', 'aria-multiline': 'true' })
         .forEach(([k, v]) => ed.root.setAttribute(k, v));
-      document.querySelector('[data-qa=texty_send_button]').onclick = () => __send(ed.getText());`,
+      input.insertAdjacentHTML('beforeend', '<div class="ql-clipboard" contenteditable="true" tabindex="-1" aria-hidden="true"></div>');
+      const sendBtn = document.querySelector('[data-qa=texty_send_button]');
+      const sync = () => document.querySelectorAll('.c-wysiwyg_container__send_button--with_options button')
+        .forEach(b => b.setAttribute('aria-disabled', String(!ed.getText().trim())));
+      ed.root.addEventListener('input', () => setTimeout(sync));
+      sendBtn.onclick = () => { if (sendBtn.getAttribute('aria-disabled') !== 'true') __send(ed.getText()); };
+      document.querySelector('[data-qa=texty_send_options_button]').onclick = () => { window.__opened = 'Schedule for later'; };`,
     editor: '.ql-editor',
     send: 'enter',
     transport: text => {
@@ -51,7 +69,7 @@ const SERVICES = [
     // The edit box of a sent message is a second Slate editor; Enter saves it with a PATCH.
     script: `const ed = SMPEditors.slate(document.getElementById('composer'), { onEnter: () => __send(ed.getText()),
         attrs: { 'aria-label': 'Message #auth', 'aria-haspopup': 'listbox', 'aria-autocomplete': 'list', 'data-can-focus': 'true' } });
-      const edit = SMPEditors.slate(document.getElementById('edit'), { onEnter: () => fetch('/api/v9/channels/2000/messages/1', {
+      const edit = SMPEditors.slate(document.getElementById('edit'), { onEnter: () => __model.push(edit.getText()) && fetch('/api/v9/channels/2000/messages/1', {
         method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ content: edit.getText() }) }) });
       const search = SMPEditors.slate(document.getElementById('search'), {
         onEnter: () => fetch('/api/v9/guilds/1000/messages/search?content=' + encodeURIComponent(search.getText())),
@@ -261,6 +279,7 @@ const SERVICES = [
     // Canvas-style editors (Google Docs-like) keep their own model from keystrokes; replacing the
     // DOM does not change what they send, so only the page-world network fallback protects them.
     name: 'Custom: keystroke-model editor that ignores DOM edits',
+    fallbackOnly: true,
     url: 'https://docs.canvas.test/d/1/edit',
     custom: { pattern: '*://docs.canvas.test/**', inputType: 'div', inputSelector: '.kix-input' },
     body: '<div class="kix-input" contenteditable="true" role="textbox" aria-label="Document content"></div>',
@@ -281,6 +300,7 @@ const SERVICES = [
 // Other composers on the same pages.
 const page = prefix => SERVICES.find(s => s.name.startsWith(prefix));
 SERVICES.push(
+  { ...page('Slack'), name: 'Slack: "Send now" button', send: '[data-qa=texty_send_button]' },
   { ...page('Discord'), name: 'Discord: editing a sent message (second Slate editor, PATCH)', editor: '#edit [data-slate-editor]' },
   { ...page('Telegram Web K'), name: 'Telegram Web K: photo caption popup, Send button labelled by text',
     editor: '.popup-new-media .input-field-input', send: '.popup-new-media .btn-primary' },
