@@ -268,11 +268,18 @@ const EDITOR_QUERY =
 // These are never message bodies and must never be scanned for secrets.
 const PERSONAL_INFO_RE = /\b(?:user[-_]?name|login|e[-_]?mail|phone|mobile|tel(?:ephone)?|f(?:irst)?[-_]?name|l(?:ast)?[-_]?name|full[-_]?name|address|street|city|state|zip|postal|country|birthday|birthdate|dob|surname|nickname|handle|account|auth(?:entication)?|otp|totp|passcode|pin)\b/i;
 
+// Single-line fields made to receive a credential: pasting an API key into "API key" is the point.
+const CREDENTIAL_FIELD_RE = /\b(?:pass(?:word|wd|phrase)?|secret|token|(?:api|access|private|license)[- ]?key)\b/i;
+// Password inputs stay ignored after a "show password" toggle turns them into type=text.
+const passwordInputs = new WeakSet();
+
 function isPersonalInfoField(el) {
   if (!el) return false;
 
   const tag  = el.tagName;
   const role = (el.getAttribute('role') || '').toLowerCase();
+  // Phone, e-mail and one-time-code fields, also contenteditable ones (Telegram's phone field).
+  if (/^(?:tel|email|numeric|decimal)$/i.test(el.getAttribute('inputmode') || '')) return true;
 
   // textarea and contenteditable/role=textbox are always text-composition areas.
   // They can carry aria-haspopup="listbox" for emoji/mention autocomplete without
@@ -287,6 +294,8 @@ function isPersonalInfoField(el) {
 
   // From here on we are dealing with <input> or other non-textarea elements.
   const type = (el.type || '').toLowerCase();
+  if (type === 'password') passwordInputs.add(el);
+  if (passwordInputs.has(el)) return true;
   // Semantic input types that are never message bodies
   if (/^(email|tel|number|password|date|datetime-local|time|month|week|color|range|file)$/.test(type)) return true;
   // ARIA widget roles — UI controls, not text composition areas
@@ -301,7 +310,9 @@ function isPersonalInfoField(el) {
   const hay = [el.name, el.id, el.getAttribute('autocomplete'),
                 el.getAttribute('placeholder'), el.getAttribute('aria-label'),
                 el.getAttribute('data-testid')].filter(Boolean).join(' ');
-  return PERSONAL_INFO_RE.test(hay);
+  // api_key, notsearch_password, webhookSecret → separate words for \b.
+  return PERSONAL_INFO_RE.test(hay) ||
+    CREDENTIAL_FIELD_RE.test(hay.replace(/([a-z\d])([A-Z])/g, '$1 $2').replace(/_/g, ' '));
 }
 
 // Returns the CSS selector that custom-site rules require editors to match, or null
@@ -486,9 +497,11 @@ function isSendButton(el) {
   const popup = (target.getAttribute('aria-haspopup') || '').toLowerCase();
   if (popup === 'dialog' || popup === 'menu' || popup === 'tree' || popup === 'grid') return false;
   if (SEND_BTN_SELECTORS.some(s => { try { return target.matches(s); } catch { return false; } })) return true;
-  const label = (target.getAttribute('aria-label') || target.getAttribute('title') || target.getAttribute('data-tooltip') || '').toLowerCase();
+  // Telegram's media caption dialogs label their Send button only with its text.
+  const text = target.matches('button,[role="button"]') ? (target.textContent || '').trim().slice(0, 40) : '';
+  const label = (target.getAttribute('aria-label') || target.getAttribute('title') || target.getAttribute('data-tooltip') || text).toLowerCase();
   // "send" must appear but not as "send a/an <noun>" (e.g. "Send a gift", "Send an image")
-  return /\bsend\b/.test(label) && !/\bsend\s+an?\s/i.test(label);
+  return /\bsend\b|^отправить/.test(label) && !/\bsend\s+an?\s/i.test(label);
 }
 
 // ─── State ────────────────────────────────────────────────────────────────────
@@ -520,6 +533,20 @@ function getEditorSecrets(editor) {
   const text = getEditorText(editor);
   if (!text || !text.trim()) return [];
   return findSecrets(maskSecNoteFooter(text), settings?.enabledPatterns, settings);
+}
+
+function pickEditorWithSecrets(nodes) {
+  return pickBestEditor([...nodes].map(resolveEditorElement).filter(ed => ed && getEditorSecrets(ed).length));
+}
+
+// Mail composers send To, Subject and body together, and the field focused last (Subject) is often
+// not the one holding the secret: look at every field the editor shares a container with the button.
+function composerEditorWithSecrets(editor, button) {
+  if (!editor || getEditorSecrets(editor).length) return editor;
+  for (let el = button; el && el !== document.body; el = el.parentElement) {
+    if (el.contains(editor)) return pickEditorWithSecrets(el.querySelectorAll(getActiveEditorQuery())) || editor;
+  }
+  return editor;
 }
 
 function updateDiscordEditorSensitivity(editor) {
@@ -1642,9 +1669,10 @@ function handleSendKeydown(e) {
   if (!isSendKeyEvent(e)) return;
   if (scanInProgress) { e.stopImmediatePropagation(); e.preventDefault(); return; }
 
-  const editor = resolveEventEditor(e);
+  let editor = resolveEventEditor(e);
   if (!editor) return;
   if (consumeAllowedUserSend(editor)) return;
+  if (e.ctrlKey || e.metaKey) editor = composerEditorWithSecrets(editor, findSendButtonNear(editor));
 
   const secrets = getEditorSecrets(editor);
   if (secrets.length === 0) return;
@@ -1653,7 +1681,9 @@ function handleSendKeydown(e) {
   e.preventDefault();
 
   const keyEvent = { key: e.key, ctrlKey: e.ctrlKey, metaKey: e.metaKey, shiftKey: e.shiftKey };
-  triggerScan(editor, null, keyEvent, null, null, secrets);
+  // Enter in a single-line form field submits the form; a replayed key event would not.
+  const form = editor.tagName === 'INPUT' ? editor.form : null;
+  triggerScan(editor, null, keyEvent, form, null, secrets);
 }
 
 window.addEventListener('keydown', handleSendKeydown, true);
@@ -1695,7 +1725,7 @@ window.addEventListener('click', e => {
   if (!isSendButton(e.target)) return;
 
   const button = e.target.closest('button,[role="button"]') || e.target;
-  const editor = findEditorNearButton(e.target);
+  const editor = composerEditorWithSecrets(findEditorNearButton(e.target), button);
 
   if (editor) {
     // After "Secure & Send" on Discord (manual re-send path), allowNextUserSend is set.
@@ -1760,8 +1790,8 @@ window.addEventListener('submit', e => {
   const form = e.target;
   if (!form) return;
 
-  // Find the primary text editor in the form
-  const editor = pickBestEditor(form.querySelectorAll(getActiveEditorQuery()));
+  // The form's field that holds a secret (a subject line can sit next to the message body)
+  const editor = pickEditorWithSecrets(form.querySelectorAll(getActiveEditorQuery()));
   if (!editor) return;
 
   const secrets = getEditorSecrets(editor);

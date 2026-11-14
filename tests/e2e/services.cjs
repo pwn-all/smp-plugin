@@ -39,11 +39,15 @@ const SERVICES = [
   {
     name: 'Discord (Slate + React composer, JSON fetch)',
     url: 'https://discord.com/channels/1000/2000',
-    body: '<main class="chat"><div class="channelTextArea" id="composer"></div></main>',
+    body: `<main class="chat"><ol class="messages"><li id="chat-messages-2000-1">deploy notes <div class="channelTextArea" id="edit"></div></li></ol>
+      <form class="form"><div class="channelTextArea" id="composer"></div></form></main>`,
+    // The edit box of a sent message is a second Slate editor; Enter saves it with a PATCH.
     script: `const ed = SMPEditors.slate(document.getElementById('composer'), {
         onEnter: () => __send(ed.getText()), attrs: { 'aria-label': 'Message #auth' } });
+      const edit = SMPEditors.slate(document.getElementById('edit'), { onEnter: () => fetch('/api/v9/channels/2000/messages/1', {
+        method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ content: edit.getText() }) }) });
       await new Promise(r => setTimeout(r, 100));`,
-    editor: '[data-slate-editor]',
+    editor: '#composer [data-slate-editor]',
     send: 'enter',
     manualResend: true,
     transport: fetchJson('/api/v9/channels/2000/messages'),
@@ -52,11 +56,16 @@ const SERVICES = [
     name: 'Telegram Web K (contenteditable, MTProto worker)',
     url: 'https://web.telegram.org/k/#@durov',
     body: `<div class="input-message-container"><div class="input-message-input" contenteditable="true" data-peer-id="777" dir="auto"></div></div>
-      <button class="btn-icon btn-send" aria-label="Send">Send</button>`,
+      <button class="btn-icon btn-send" aria-label="Send">Send</button>
+      <div class="popup popup-send-photo popup-new-media active"><div class="popup-header"><span class="popup-title">Send Photo</span>
+        <button class="btn-primary btn-color-primary">Send</button></div>
+        <div class="input-field"><div class="input-field-input" contenteditable="true" role="textbox" aria-multiline="true"></div></div></div>`,
     script: `window.__worker = new Worker('/__worker.js');
       const el = document.querySelector('.input-message-input');
       el.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); __send(el.innerText); } });
-      document.querySelector('.btn-send').onclick = () => __send(el.innerText);`,
+      document.querySelector('.btn-send').onclick = () => __send(el.innerText);
+      const caption = document.querySelector('.popup-new-media .input-field-input');
+      document.querySelector('.popup-new-media .btn-primary').onclick = () => __send(caption.innerText);`,
     editor: '.input-message-input',
     send: 'enter',
     transport: viaWorker,
@@ -66,11 +75,16 @@ const SERVICES = [
     url: 'https://web.telegram.org/a/#777',
     body: `<div class="message-input-wrapper"><div id="editable-message-text" class="form-control allow-selection" contenteditable="true"
         role="textbox" dir="auto" tabindex="0" aria-label="Message"></div></div>
-      <button class="Button send default secondary round" aria-label="Send Message" title="Send Message">Send</button>`,
+      <button class="Button send default secondary round" aria-label="Send Message" title="Send Message">Send</button>
+      <div class="Modal AttachmentModal open" role="dialog"><div class="modal-content">
+        <div id="editable-message-text-modal" class="form-control allow-selection" contenteditable="true" role="textbox" dir="auto" aria-label="Add a caption..."></div>
+        <button class="Button smaller primary inline"><i class="icon icon-new-send"></i>Send</button></div></div>`,
     script: `window.__worker = new Worker('/__worker.js');
       const el = document.getElementById('editable-message-text');
       el.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); __send(el.innerText); } });
-      document.querySelector('button.send').onclick = () => __send(el.innerText);`,
+      document.querySelector('button.send').onclick = () => __send(el.innerText);
+      const caption = document.getElementById('editable-message-text-modal');
+      document.querySelector('.AttachmentModal button').onclick = () => __send(caption.innerText);`,
     editor: '#editable-message-text',
     send: 'enter',
     transport: viaWorker,
@@ -107,17 +121,22 @@ const SERVICES = [
   {
     name: 'Outlook on the web /owa/ (RoosterJS, Ctrl+Enter)',
     url: 'https://mail.contoso.com/owa/#path=/mail/inbox',
-    body: `<div role="main"><div id="composer" aria-label="Message body" style="min-height:120px"></div>
+    body: `<div role="main"><div contenteditable="true" role="textbox" aria-label="To"></div>
+      <input type="text" aria-label="Add a subject" maxlength="255">
+      <div id="composer" aria-label="Message body" style="min-height:120px"></div>
       <button title="Send" aria-label="Send">Send</button></div>`,
     script: `const ed = SMPEditors.rooster(document.getElementById('composer'));
       const send = () => __send(ed.getText());
       document.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } });
       document.querySelector('button[title=Send]').onclick = send;`,
     editor: '#composer',
+    fields: [['[aria-label=To]', 'ops@corp.example'], ['[aria-label="Add a subject"]', 'staging access']],
     send: 'ctrl+enter',
     transport: text => fetch('/owa/service.svc?action=CreateItem', {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ Body: { BodyType: 'Text', Value: text }, MessageDisposition: 'SendAndSaveCopy' }),
+      body: JSON.stringify({ ToRecipients: [document.querySelector('[aria-label=To]').innerText],
+        Subject: document.querySelector('[aria-label="Add a subject"]').value,
+        Body: { BodyType: 'Text', Value: text }, MessageDisposition: 'SendAndSaveCopy' }),
     }),
   },
 
@@ -163,14 +182,17 @@ const SERVICES = [
     name: 'Custom: Gmail-style contenteditable, Send button, form-encoded fetch',
     url: 'https://mail.webmail.test/mail/u/0/#inbox?compose=new',
     custom: { pattern: '*://mail.webmail.test/**', inputType: 'div', inputSelector: '[aria-label="Message Body"]' },
-    body: `<div role="dialog" aria-label="New Message"><div contenteditable="true" role="textbox" aria-label="Message Body" g_editable="true" style="min-height:80px"></div>
+    body: `<div role="dialog" aria-label="New Message"><input role="combobox" aria-label="To recipients" autocomplete="off">
+      <input name="subjectbox" placeholder="Subject" aria-label="Subject">
+      <div contenteditable="true" role="textbox" aria-label="Message Body" g_editable="true" style="min-height:80px"></div>
       <div role="button" tabindex="0" aria-label="Send ‪(Ctrl-Enter)‬" data-tooltip="Send ‪(Ctrl-Enter)‬">Send</div></div>`,
     script: `const el = document.querySelector('[aria-label="Message Body"]');
       document.querySelector('[role=button]').onclick = () => __send(el.innerHTML);`,
     editor: '[aria-label="Message Body"]',
+    fields: [['[aria-label="To recipients"]', 'ops@corp.example'], ['[name=subjectbox]', 'staging access']],
     send: '[role=button][data-tooltip^=Send]',
-    transport: text => fetch('/mail/u/0/sendmail', { method: 'POST',
-      body: new URLSearchParams({ to: 'ops@corp.example', subject: 'access', body: text }) }),
+    transport: text => fetch('/mail/u/0/sendmail', { method: 'POST', body: new URLSearchParams({
+      to: document.querySelector('[aria-label="To recipients"]').value, subject: document.querySelector('[name=subjectbox]').value, body: text }) }),
   },
   {
     name: 'Custom: classic forum <form method=post> with textarea',
@@ -218,6 +240,67 @@ const SERVICES = [
   },
 ];
 
-const CUSTOM_HOSTS = SERVICES.filter(s => s.custom).map(s => new URL(s.url).host);
+// Other composers on the same pages.
+const page = prefix => SERVICES.find(s => s.name.startsWith(prefix));
+SERVICES.push(
+  { ...page('Discord'), name: 'Discord: editing a sent message (second Slate editor, PATCH)', editor: '#edit [data-slate-editor]' },
+  { ...page('Telegram Web K'), name: 'Telegram Web K: photo caption popup, Send button labelled by text',
+    editor: '.popup-new-media .input-field-input', send: '.popup-new-media .btn-primary' },
+  { ...page('Telegram Web A'), name: 'Telegram Web A: attachment caption modal, Send button labelled by text',
+    editor: '#editable-message-text-modal', send: '.AttachmentModal button' },
+);
 
-module.exports = { SERVICES, CUSTOM_HOSTS };
+// Sign-in and settings forms on protected sites. Their fields are for credentials, so what is typed
+// there must reach the app unchanged and never open the dialog.
+const FORM_PAGES = [
+  {
+    name: 'Discord sign-in',
+    url: 'https://discord.com/login',
+    body: `<form id="login"><input class="inputDefault" name="email" type="text" aria-label="Email or Phone Number" autocomplete="off">
+      <input class="inputDefault" name="password" type="password" aria-label="Password" autocomplete="off">
+      <button type="submit">Log In</button></form>`,
+    script: `document.getElementById('login').onsubmit = e => { e.preventDefault();
+      __send(JSON.stringify({ login: e.target.email.value, password: e.target.password.value })); };`,
+    transport: text => fetch('/api/v9/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: text }),
+  },
+  {
+    // tweb markup: the phone field is a contenteditable with inputmode=decimal; the 2FA password
+    // input has a show-password toggle that turns it into type=text.
+    name: 'Telegram Web K sign-in',
+    url: 'https://web.telegram.org/k/login',
+    body: `<div class="input-field input-field-phone"><div class="input-field-input" contenteditable="true" role="textbox"
+        aria-multiline="false" dir="ltr" inputmode="decimal"></div></div>
+      <div class="input-field input-field-password"><input type="password" required name="notsearch_password" autocomplete="off" class="input-field-input">
+        <div class="btn-icon toggle-visible" role="button" aria-label="Show password" aria-pressed="false">show</div></div>`,
+    script: `window.__worker = new Worker('/__worker.js');
+      const phone = document.querySelector('.input-field-phone .input-field-input');
+      const pw = document.querySelector('[name=notsearch_password]');
+      phone.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault();
+        __send(JSON.stringify({ method: 'auth.sendCode', phone_number: phone.innerText })); } });
+      pw.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault();
+        __send(JSON.stringify({ method: 'auth.checkPassword', password: pw.value })); } });
+      document.querySelector('.toggle-visible').onclick = () => { pw.type = pw.type === 'password' ? 'text' : 'password'; };`,
+    transport: text => window.__worker.postMessage(JSON.parse(text)),
+  },
+  {
+    // A custom rule that guards every <input> of an admin site.
+    name: 'Custom: settings form, every <input> guarded',
+    url: 'https://admin.corp.test/settings/integrations',
+    custom: { pattern: '*://admin.corp.test/**', inputType: 'input', inputSelector: 'input' },
+    body: `<form id="settings"><input type="email" name="email"><input type="tel" name="phone">
+      <input type="password" name="pw"><button type="button" id="showPw" aria-label="Show password">show</button>
+      <input type="text" name="api_key" placeholder="API key">
+      <label for="webhookSigningSecret">Webhook signing secret</label><input type="text" name="wh" id="webhookSigningSecret">
+      <input type="text" name="code" inputmode="numeric" autocomplete="one-time-code">
+      <input type="text" name="note" placeholder="Note for the team"><button type="submit">Save</button></form>`,
+    script: `const form = document.getElementById('settings');
+      document.getElementById('showPw').onclick = () => { form.pw.type = form.pw.type === 'password' ? 'text' : 'password'; };
+      form.onsubmit = e => { e.preventDefault(); __send(new URLSearchParams(new FormData(form)).toString()); };`,
+    transport: text => fetch('/api/settings', { method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: text }),
+  },
+];
+
+const CUSTOM_HOSTS = [...SERVICES, ...FORM_PAGES].filter(s => s.custom).map(s => new URL(s.url).host);
+
+module.exports = { SERVICES, FORM_PAGES, CUSTOM_HOSTS };

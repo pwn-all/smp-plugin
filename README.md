@@ -27,7 +27,8 @@ Generated SecNote URLs are bearer secrets until first successful view or expiry.
 |---|---|
 | **40 detection patterns** | API keys (OpenAI, Anthropic, AWS, GitHub, Stripe, GCP, Azure, and more), JWTs, bearer tokens, private keys, TOTP URIs, connection strings, and high-entropy generic tokens |
 | **Shannon entropy analysis** | Optional statistical detection for secrets that don't match a named pattern; configurable sensitivity |
-| **Confirmation modal** | Intercepts the send action and shows a Shadow DOM dialog listing every detected secret before the original plaintext is transmitted |
+| **Confirmation modal** | Intercepts the send action and shows a Shadow DOM dialog listing every detected secret before the original plaintext is transmitted; on Send every field of a mail composer (To, Subject, body) is checked, not only the focused one |
+| **Leaves credential fields alone** | Password (also after "show password"), e-mail, phone, one-time-code and API key / token / secret inputs are never scanned, so sign-in and settings forms work as usual |
 | **AES-256-GCM encryption** | The key lives in the recipient URL fragment — never sent to the SecNote server during note retrieval |
 | **One-time view** | The original unmodified SecNote server software deletes the note on first successful retrieval; configurable TTL (12 h or 24 h) |
 | **Ed25519 response verification** | Every response must carry an `x-secnote-sig-v2` signature bound to the request (method, path, fresh request id, body hash); TOFU trust model; optional pubkey pinning in every link |
@@ -229,7 +230,7 @@ npm test           # detector corpus, protocol rules, Argon2id vector, live SecN
 npm run test:e2e   # the extension in Chromium against a live SecNote server
 ```
 
-`npm run test:e2e` serves mock chat apps under the real hostnames (Slack, Discord, Telegram Web K and A, Teams, WhatsApp Web, Outlook `/owa/`) and as custom sites (Mattermost-style textarea, ProseMirror prompt, Lexical, Gmail-style, a forum `<form>`, an iframe composer, a keystroke-model editor). Each one is built on the editor engine the real app uses (Quill, Slate, CKEditor 5, Lexical, RoosterJS, ProseMirror, React). The test captures what actually leaves the page (fetch, XHR, WebSocket, worker, form post) and checks that no raw secret is in it and that the SecNote link in it opens to the original secrets. `ONLY=<name>` runs a subset, `HEADED=1` shows the browser.
+`npm run test:e2e` serves mock chat apps under the real hostnames (Slack, Discord with its message edit box, Telegram Web K and A with their photo caption dialogs, Teams, WhatsApp Web, Outlook `/owa/` with To and Subject), sign-in forms (Discord, Telegram 2FA password with "show password") and a settings form with e-mail, phone, password, API key, webhook secret and one-time-code fields, and as custom sites (Mattermost-style textarea, ProseMirror prompt, Lexical, Gmail-style, a forum `<form>`, an iframe composer, a keystroke-model editor). Each one is built on the editor engine the real app uses (Quill, Slate, CKEditor 5, Lexical, RoosterJS, ProseMirror, React). The test captures what actually leaves the page (fetch, XHR, WebSocket, worker, form post) and checks that no raw secret is in it and that the SecNote link in it opens to the original secrets. `ONLY=<name>` runs a subset, `HEADED=1` shows the browser.
 
 ---
 

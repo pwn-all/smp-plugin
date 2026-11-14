@@ -124,8 +124,7 @@ Failure to enforce these checks would allow a cross-origin frame (ad iframe, emb
 
 `dist/secretDetector.js` runs in the isolated world and scans editor text. It deliberately skips:
 
-- Fields with `autocomplete="current-password"` or `type="password"` (personal credentials)
-- Email input fields
+- Credential and personal-info fields, where a secret is typed on purpose: `type="password"` (also after a "show password" toggle turns it into `type="text"`), `email`/`tel` inputs, `inputmode` tel/email/numeric/decimal (Telegram's phone field, one-time codes), one-time-code and credit-card `autocomplete`, and inputs whose name, id, label or placeholder names a password, secret, token or API/access/private key, or an e-mail, phone, login or address
 - Strings already containing `{SC:…}` placeholders (no re-encryption loops)
 - SecNote footer lines (`One-time view of secrets: <url>`); text typed after such a line is still scanned
 - Bare URLs (`see https://…`); URLs with embedded credentials or token parameters are still detected

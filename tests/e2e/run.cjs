@@ -16,7 +16,8 @@ const { join } = require('node:path');
 const { buildSync } = require('esbuild');
 const { chromium } = require('playwright');
 const { startSecNote, ROOT } = require('../helpers/secnote.cjs');
-const { SERVICES, CUSTOM_HOSTS } = require('./services.cjs');
+const { SERVICES, FORM_PAGES, CUSTOM_HOSTS } = require('./services.cjs');
+const PAGES = [...SERVICES, ...FORM_PAGES];
 
 const SECRETS = {
   password: 'Kx9-mQ2vLp7zT',
@@ -65,7 +66,8 @@ async function routeOrigin(origin, services) {
       sent.push({ host, path, body: req.postDataBuffer()?.toString('utf8') ?? '' });
       return route.fulfill({ contentType: 'application/json', body: '{"ok":true}' });
     }
-    const svc = services.find(s => path.startsWith(new URL(s.url).pathname)) || services[0];
+    const prefix = s => new URL(s.url).pathname;
+    const svc = services.filter(s => path.startsWith(prefix(s))).sort((a, b) => prefix(b).length - prefix(a).length)[0] || services[0];
     if (svc.frames?.[path]) return route.fulfill({ contentType: 'text/html', body: svc.frames[path] });
     return route.fulfill({ contentType: 'text/html', body: pageHtml(svc) });
   });
@@ -91,6 +93,15 @@ async function typeMessage(page, svc, lines) {
   for (let i = 0; i < lines.length; i++) {
     if (i) await page.keyboard.press('Shift+Enter');
     await page.keyboard.type(lines[i], { delay: 0 });
+  }
+}
+
+// Other fields of the composer (To, Subject) are filled after the message, as people do, so the
+// send starts from them.
+async function fillFields(page, svc) {
+  for (const [selector, value] of svc.fields || []) {
+    await page.locator(selector).click();
+    await page.keyboard.type(value, { delay: 0 });
   }
 }
 
@@ -144,7 +155,7 @@ test.before(async () => {
   [sw] = context.serviceWorkers();
   if (!sw) sw = await context.waitForEvent('serviceworker');
   const origins = new Map();
-  for (const svc of SERVICES) {
+  for (const svc of PAGES) {
     const origin = new URL(svc.url).origin;
     origins.set(origin, [...(origins.get(origin) || []), svc]);
   }
@@ -156,7 +167,7 @@ test.before(async () => {
   await sw.evaluate(async s => { await chrome.storage.sync.set(s); }, {
     apiEndpoint: server.endpoint,
     trustedApiKeys: { [server.endpoint]: server.pubkey },
-    customRules: SERVICES.filter(s => s.custom).map((s, i) => ({ id: `rule${i}`, label: s.name, enabled: true, ...s.custom })),
+    customRules: PAGES.filter(s => s.custom).map((s, i) => ({ id: `rule${i}`, label: s.name, enabled: true, ...s.custom })),
   });
   await sw.evaluate(() => new Promise((resolve, reject) => {
     const deadline = Date.now() + 5000;
@@ -184,6 +195,7 @@ for (const svc of SERVICES.filter(only)) {
     const { page, errors } = await openService(svc);
     try {
       await typeMessage(page, svc, LINES);
+      await fillFields(page, svc);
       const before = sent.length;
       await triggerSend(page, svc);
       const secure = page.locator('#secureBtn');
@@ -212,6 +224,7 @@ for (const svc of SERVICES.filter(only)) {
       assert.equal(payloads.length, 1, `${svc.name}: expected one send, got ${payloads.length}:\n${raw}`);
       const all = raw.includes('%3A%2F%2F') ? decodeURIComponent(raw.replace(/\+/g, ' ')) : raw; // form-encoded bodies
       assert.match(all, /\{SC:0001\}/, `${svc.name}: placeholder missing:\n${all}`);
+      for (const [, value] of svc.fields || []) assert.ok(all.includes(value), `${svc.name}: ${value} was not sent as typed:\n${all}`);
       const link = all.match(LINK_RE);
       assert.ok(link, `${svc.name}: SecNote link missing:\n${all}`);
       const note = await server.viewNote(link[0].replace('&amp;', '&'));
@@ -223,6 +236,95 @@ for (const svc of SERVICES.filter(only)) {
     }
   });
 }
+
+async function typeInto(page, selector, value) {
+  await page.locator(selector).click();
+  await page.keyboard.type(value, { delay: 0 });
+}
+
+async function assertNoDialog(page, name) {
+  await page.waitForTimeout(400);
+  assert.equal(await page.locator('#secnote-guard-host').count(), 0, `${name}: the dialog opened on a credential field`);
+}
+
+const form = name => FORM_PAGES.find(p => p.name.startsWith(name));
+const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKey: 'sk-pr\x6Fj-Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z',
+  webhook: 'whs\x65c_8fJ2kLmN4pQrS6tUvWxYz0aBcDeFgHi', code: '482913' };
+
+(only({ name: 'sign-in' }) ? test : test.skip)('sign-in forms: e-mail, phone and password (also after "show password") go to the app as typed', async () => {
+  const discord = form('Discord sign-in');
+  let { page } = await openService(discord);
+  try {
+    await typeInto(page, 'input[name=email]', CREDENTIALS.email);
+    await typeInto(page, 'input[name=password]', SECRETS.password);
+    const before = sent.length;
+    await page.keyboard.press('Enter');
+    const login = await waitForSent(before, 'discord.com', 5000);
+    await assertNoDialog(page, discord.name);
+    assert.deepEqual(JSON.parse(login[0]?.body ?? '{}'), { login: CREDENTIALS.email, password: SECRETS.password });
+  } finally {
+    await page.close();
+  }
+
+  const telegram = form('Telegram Web K sign-in');
+  ({ page } = await openService(telegram));
+  try {
+    let before = sent.length;
+    await typeInto(page, '.input-field-phone .input-field-input', CREDENTIALS.phone);
+    await page.keyboard.press('Enter');
+    assert.match((await waitForSent(before, 'web.telegram.org', 5000))[0]?.body ?? '', /"phone_number":"\+1 415 555 0100"/);
+    await typeInto(page, '[name=notsearch_password]', SECRETS.password);
+    await page.click('.toggle-visible');
+    assert.equal(await page.getAttribute('[name=notsearch_password]', 'type'), 'text');
+    await page.click('[name=notsearch_password]');
+    before = sent.length;
+    await page.keyboard.press('Enter');
+    const check = await waitForSent(before, 'web.telegram.org', 5000);
+    await assertNoDialog(page, telegram.name);
+    assert.match(check[0]?.body ?? '', new RegExp(`"password":"${SECRETS.password}"`));
+  } finally {
+    await page.close();
+  }
+});
+
+(only({ name: 'settings form' }) ? test : test.skip)('settings form: credential fields are left alone, a secret in the note is secured', async () => {
+  const svc = form('Custom: settings form');
+  const host = new URL(svc.url).host;
+  const { page, errors } = await openService(svc);
+  const decode = body => decodeURIComponent(body.replace(/\+/g, ' '));
+  try {
+    await typeInto(page, '[name=email]', CREDENTIALS.email);
+    await typeInto(page, '[name=phone]', CREDENTIALS.phone);
+    await typeInto(page, '[name=pw]', SECRETS.password);
+    await page.click('#showPw'); // the password is now in a type=text field
+    await typeInto(page, '[name=code]', CREDENTIALS.code);
+    await typeInto(page, '[name=api_key]', CREDENTIALS.apiKey);
+    await typeInto(page, '#webhookSigningSecret', CREDENTIALS.webhook);
+    let before = sent.length;
+    await page.keyboard.press('Enter');
+    const saved = await waitForSent(before, host, 5000);
+    await assertNoDialog(page, svc.name);
+    const fields = Object.fromEntries(new URLSearchParams(saved[0]?.body ?? ''));
+    assert.deepEqual(fields, { email: CREDENTIALS.email, phone: CREDENTIALS.phone, pw: SECRETS.password,
+      api_key: CREDENTIALS.apiKey, wh: CREDENTIALS.webhook, code: CREDENTIALS.code, note: '' });
+
+    // The free-text field of the same form is guarded.
+    await typeInto(page, '[name=note]', `rotate the db, temporary password: ${SECRETS.dbPassword}`);
+    before = sent.length;
+    await page.keyboard.press('Enter');
+    await page.locator('#secureBtn').click({ timeout: 5000 });
+    const secured = await waitForSent(before, host);
+    assert.equal(secured.length, 1);
+    const note = new URLSearchParams(secured[0].body).get('note');
+    assert.ok(!decode(secured[0].body).includes(SECRETS.dbPassword), `raw secret left the page: ${note}`);
+    assert.match(note, /temporary password: \{SC:0001\}/);
+    assert.equal(new URLSearchParams(secured[0].body).get('api_key'), CREDENTIALS.apiKey);
+    assert.match(await server.viewNote(note.match(LINK_RE)[0]), new RegExp(SECRETS.dbPassword));
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
+});
 
 (only({ name: 'discord' }) ? test : test.skip)('a clean message is sent unchanged, Cancel keeps it, Send as-is sends it', async () => {
   const svc = SERVICES.find(s => s.name.startsWith('Discord'));
