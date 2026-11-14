@@ -142,6 +142,10 @@ test('concurrent custom-site refreshes do not register duplicate script IDs', as
   bg.chrome.scripting = {
     getRegisteredContentScripts: (_, cb) => setTimeout(() => cb([...registered.values()]), 1),
     unregisterContentScripts: ({ ids }, cb) => later(cb, () => ids.forEach(id => registered.delete(id))),
+    updateContentScripts: (scripts, cb) => later(cb, () => {
+      for (const s of scripts) if (!registered.has(s.id)) throw new Error(`No script with ID '${s.id}'`);
+      for (const s of scripts) registered.set(s.id, { ...registered.get(s.id), ...s });
+    }),
     registerContentScripts: (scripts, cb) => later(cb, () => {
       for (const s of scripts) if (registered.has(s.id)) throw new Error(`Duplicate script ID '${s.id}'`);
       for (const s of scripts) registered.set(s.id, s);
@@ -150,6 +154,14 @@ test('concurrent custom-site refreshes do not register duplicate script IDs', as
   const results = await Promise.all([bg.send({ action: 'refreshContentScripts' }), bg.send({ action: 'refreshContentScripts' })]);
   for (const r of results) assert.equal(r.success, true, r.error);
   assert.deepEqual([...registered.keys()].sort(), ['secnote-custom-bridge', 'secnote-custom-interceptor']);
+  // Later refreshes update the scripts in place: a page loading meanwhile is never left unguarded.
+  const sizes = [];
+  const realUnregister = bg.chrome.scripting.unregisterContentScripts;
+  bg.chrome.scripting.unregisterContentScripts = (filter, cb) => realUnregister(filter, () => { sizes.push(registered.size); cb(); });
+  bg.store.customRules = [...bg.store.customRules, { id: 's', pattern: '*://chat2.example.com/**', inputType: 'div' }];
+  assert.equal((await bg.send({ action: 'refreshContentScripts' })).success, true);
+  assert.deepEqual(sizes, [], 'scripts were unregistered during a refresh');
+  assert.deepEqual([...registered.get('secnote-custom-bridge').matches].sort(), ['https://chat.example.com/*', 'https://chat2.example.com/*']);
 });
 
 const live = serverBinary() ? test : test.skip;

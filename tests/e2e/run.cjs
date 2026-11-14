@@ -601,7 +601,7 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
     await pill.click();
     await opt.waitForFunction(() => document.querySelector('[data-site=slack]').getAttribute('aria-pressed') === 'false');
     assert.deepEqual((await sw.evaluate(() => chrome.storage.sync.get('disabledBuiltins'))).disabledBuiltins, ['slack']);
-    await page.waitForTimeout(300);
+    await page.waitForTimeout(1000); // the open tab's bridge reloads its settings on storage.onChanged
     let before = sent.length;
     await typeMessage(page, slack, LINES.slice(0, 2));
     await page.keyboard.press('Enter');
@@ -612,7 +612,7 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
     await pill.click();
     await opt.waitForFunction(() => document.querySelector('[data-site=slack]').getAttribute('aria-pressed') === 'true');
     assert.deepEqual((await sw.evaluate(() => chrome.storage.sync.get('disabledBuiltins'))).disabledBuiltins, []);
-    await page.waitForTimeout(300);
+    await page.waitForTimeout(1000);
     before = sent.length;
     await typeMessage(page, slack, LINES.slice(0, 2));
     await page.keyboard.press('Enter');
@@ -639,7 +639,8 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
   try {
     await page.goto(`https://${host}/room/1`);
     await opt.goto(new URL('options.html', sw.url()).href);
-    assert.equal(await opt.locator('#customPills [data-rule]').count(), PAGES.filter(s => s.custom).length);
+    // The pills render once chrome.storage has answered.
+    await opt.waitForFunction(n => document.querySelectorAll('#customPills [data-rule]').length === n, PAGES.filter(s => s.custom).length);
 
     // What the menu click hands the service worker. A worker has no user gesture for
     // chrome.permissions.request here; the host's access is already granted, so it goes on.

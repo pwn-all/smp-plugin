@@ -596,19 +596,25 @@ async function filterPermittedMatches(matches) {
   return permitted;
 }
 
+function scriptingUpdateContentScripts(scripts) {
+  return new Promise((resolve, reject) => {
+    chrome.scripting.updateContentScripts(scripts, () => {
+      const err = chrome.runtime.lastError;
+      if (err) reject(new Error(err.message));
+      else resolve();
+    });
+  });
+}
+
+// Scripts already registered are updated in place: unregistering and registering again left a
+// moment with none, and a page of a custom site loading then was not guarded.
 async function registerCustomContentScripts(customRules) {
   if (!chrome.scripting?.registerContentScripts) return;
 
-  const registered = await scriptingGetRegisteredContentScripts();
-  const customIds = registered
+  const registeredIds = (await scriptingGetRegisteredContentScripts())
     .map(script => script.id)
     .filter(id => typeof id === 'string' && id.startsWith(CUSTOM_CONTENT_SCRIPT_ID_PREFIX));
-  if (customIds.length > 0) {
-    await scriptingUnregisterContentScripts({ ids: customIds });
-  }
-
   const matches = await filterPermittedMatches(collectCustomContentScriptMatches(customRules));
-  if (matches.length === 0) return;
 
   const base = {
     matches,
@@ -619,8 +625,7 @@ async function registerCustomContentScripts(customRules) {
     matchOriginAsFallback: true,
     persistAcrossSessions: true,
   };
-
-  await scriptingRegisterContentScripts([
+  const wanted = matches.length === 0 ? [] : [
     {
       id: CUSTOM_INTERCEPTOR_SCRIPT_ID,
       ...base,
@@ -633,12 +638,18 @@ async function registerCustomContentScripts(customRules) {
       js: ['dist/secretDetector.js', 'bridge.js'],
       css: ['content.css'],
     },
-  ]);
+  ];
+  const wantedIds = wanted.map(script => script.id);
+  const stale = registeredIds.filter(id => !wantedIds.includes(id));
+  if (stale.length > 0) await scriptingUnregisterContentScripts({ ids: stale });
+  const existing = wanted.filter(script => registeredIds.includes(script.id));
+  if (existing.length > 0) await scriptingUpdateContentScripts(existing);
+  await scriptingRegisterContentScripts(wanted.filter(script => !registeredIds.includes(script.id)));
 }
 
 // Saving settings fires storage.onChanged and the options page's refresh message together; two
-// overlapping unregister+register passes both see no scripts and the second fails with
-// "Duplicate script ID", so refreshes run one at a time.
+// overlapping passes both saw no scripts and the second failed with "Duplicate script ID", so
+// refreshes run one at a time.
 let customScriptsRefresh = Promise.resolve();
 
 function refreshCustomContentScripts() {
