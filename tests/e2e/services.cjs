@@ -379,6 +379,41 @@ const SERVICES = [
     transport: text => fetch('/api.php?act=a_send', { method: 'POST', body: new URLSearchParams({ peer_id: '2000000001', msg: text }) }),
   },
   {
+    // LinkedIn messaging as linkedin.com renders it (structure only): an Ember contenteditable with a
+    // <p> per line whose text model (attributedTextManager) follows input events, a submit Send
+    // button disabled while empty, and the send-mode setting. pressEnterToSend defaults to false, so
+    // Enter is a newline unless the user turned on "Press Enter to Send" (?enterSend here).
+    name: 'Custom: LinkedIn messaging, "Press Enter to Send" on',
+    url: 'https://www.linkedin.com/messaging/thread/2-MDAwMQ==/?enterSend',
+    custom: { pattern: '*://www.linkedin.com/**', inputType: 'div', inputSelector: '.msg-form__contenteditable' },
+    body: `<form class="msg-form msg-form--thread-footer-feature"><div class="msg-form__msg-content-container msg-form__message-texteditor">
+        <div class="msg-form__contenteditable t-14 notranslate" contenteditable="true" role="textbox" dir="auto" aria-multiline="true"
+          aria-label="Write a message…"><p><br></p></div><div aria-hidden="true" class="msg-form__placeholder" data-placeholder="Write a message…"></div></div>
+      <footer class="msg-form__footer"><div class="msg-form__left-actions"><input name="persist" value="true" type="hidden">
+        <button class="msg-form__footer-action" type="button" aria-label="Attach an image">+</button></div>
+        <div class="msg-form__right-actions"><button class="msg-form__send-button artdeco-button" disabled type="submit">Send</button>
+          <button class="msg-form__send-toggle" type="button" aria-label="Open send options">…</button>
+          <fieldset data-test-msg-ui-send-mode-toggle-presenter__hovercard><legend>Choose a send option</legend>
+            <input id="enter-to-send" name="send-settings" value="enterSend" type="radio"><label for="enter-to-send">Press Enter to Send</label>
+            <input id="click-to-send" name="send-settings" value="send" type="radio"><label for="click-to-send">Click Send</label></fieldset></div></footer></form>`,
+    script: `const form = document.querySelector('.msg-form'), ed = form.querySelector('.msg-form__contenteditable');
+      const btn = form.querySelector('.msg-form__send-button'), enterSend = location.search.includes('enterSend');
+      document.getElementById(enterSend ? 'enter-to-send' : 'click-to-send').checked = true;
+      let model = '';
+      ed.addEventListener('input', () => {
+        model = [...ed.childNodes].map(n => n.nodeType === 1 ? n.innerText.replace(/\\n$/, '') : n.textContent).join('\\n');
+        btn.disabled = !model.trim();
+      });
+      ed.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && enterSend && model.trim()) { e.preventDefault(); form.requestSubmit(); } });
+      form.addEventListener('submit', e => { e.preventDefault(); if (!model.trim()) return;
+        __send(model); ed.innerHTML = '<p><br></p>'; model = ''; btn.disabled = true; });`,
+    editor: '.msg-form__contenteditable',
+    send: 'enter',
+    transport: text => fetch('/voyager/api/voyagerMessagingDashMessengerMessages?action=createMessage', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ message: { body: { attributes: [], text } }, dedupeByClientGeneratedToken: false }) }),
+  },
+  {
     // Web-component chat widgets (Deep Chat and others) keep the composer in an open shadow root:
     // key and focus events reach the page retargeted to the host element.
     name: 'Custom: chat web component, composer in a shadow root',

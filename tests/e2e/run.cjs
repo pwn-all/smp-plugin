@@ -479,6 +479,39 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
   }
 });
 
+// LinkedIn's default "Click Send": Enter only adds a line, but the extension cannot tell that from
+// "Press Enter to Send", so an Enter after a secret opens the dialog (a false alarm costs a click).
+// Secure must then leave a composer the user keeps typing in, and Send must send links only.
+(only({ name: 'linkedin' }) ? test : test.skip)('LinkedIn "Click Send": Enter after a secret secures in place, Send sends the links', async () => {
+  const svc = SERVICES.find(s => s.name.startsWith('Custom: LinkedIn'));
+  const host = new URL(svc.url).host;
+  const { page, errors } = await openService({ ...svc, url: svc.url.replace('?enterSend', '') });
+  try {
+    const before = sent.length;
+    await page.locator(svc.editor).click();
+    await page.keyboard.type(LINES[0], { delay: 0 });
+    await page.keyboard.press('Enter'); // no secret yet: a plain newline
+    await page.keyboard.type(LINES[1], { delay: 0 });
+    await page.keyboard.press('Enter');
+    await page.locator('#secureBtn').click({ timeout: 5000 });
+    await page.waitForFunction(sel => document.querySelector(sel).innerText.includes('{SC:0001}'), svc.editor);
+    await page.waitForTimeout(500);
+    assert.deepEqual(sentSince(before, host), [], 'Enter in "Click Send" mode must not send');
+    await page.keyboard.type(LINES[2], { delay: 0 });
+    await page.locator('.msg-form__send-button').click();
+    await page.locator('#secureBtn').click({ timeout: 5000 });
+    const all = assertNoRawSecrets('linkedin', await waitForSent(before, host));
+    const model = await page.evaluate(() => window.__model.at(-1));
+    assert.ok(!model.includes(SECRETS.password) && !model.includes(SECRETS.github), `raw secret in the app model:\n${model}`);
+    const links = all.match(new RegExp(LINK_RE.source, 'g')) || [];
+    const notes = await Promise.all(links.map(l => server.viewNote(l.replace('&amp;', '&'))));
+    assert.ok(notes.join('\n').includes(SECRETS.password) && notes.join('\n').includes(SECRETS.github), notes.join('\n'));
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
+});
+
 (only({ name: 'options' }) ? test : test.skip)('options page: test connection, trust the new server key, save', async () => {
   await sw.evaluate(async endpoint => {
     await chrome.storage.sync.set({ trustedApiKeys: {}, apiEndpoint: '' });
