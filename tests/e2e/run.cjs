@@ -512,7 +512,7 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
   }
 });
 
-(only({ name: 'options' }) ? test : test.skip)('options page: test connection, trust the new server key, save', async () => {
+(only({ name: 'options' }) ? test : test.skip)('options page: test connection, trust the new server key, add a site, save', async () => {
   await sw.evaluate(async endpoint => {
     await chrome.storage.sync.set({ trustedApiKeys: {}, apiEndpoint: '' });
     return endpoint;
@@ -530,12 +530,18 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
     assert.equal(await page.isVisible('#tofuMismatch'), false);
     await page.click('#tofuTrustBtn');
     await page.waitForFunction(() => document.getElementById('testResult').textContent.includes('Server trusted'));
+    // A changed rule list makes Save refresh the custom scripts twice at once (storage.onChanged
+    // and the options page's message); that used to fail with "Duplicate script ID".
+    await page.click('#addRuleBtn');
+    await page.locator('#rulesList .rule-pattern').last().fill(`*://${CUSTOM_HOSTS[0]}/**`);
     await page.click('#saveBtn');
     await page.waitForFunction(() => document.getElementById('saveMsg').classList.contains('visible'));
     assert.equal(await page.textContent('#saveMsg'), '✓ Saved');
     const stored = await sw.evaluate(() => chrome.storage.sync.get(['apiEndpoint', 'trustedApiKeys']));
     assert.equal(stored.apiEndpoint, server.endpoint);
     assert.equal(stored.trustedApiKeys[server.endpoint], server.pubkey);
+    assert.deepEqual((await sw.evaluate(() => chrome.scripting.getRegisteredContentScripts())).map(s => s.id).sort(),
+      ['secnote-custom-bridge', 'secnote-custom-interceptor']);
   } finally {
     await page.close();
   }
