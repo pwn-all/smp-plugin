@@ -48,7 +48,7 @@ const AUTO_ENABLE_NEW_PATTERN_IDS = ['language_agnostic_credential', 'high_entro
 const LEGACY_DEFAULT_PATTERN_IDS = ALL_PATTERN_IDS.filter(id => !AUTO_ENABLE_NEW_PATTERN_IDS.includes(id));
 
 const DEFAULTS = {
-  apiEndpoint:     '',
+  apiEndpoint:     'https://notes.pwn-all.com', // background.js DEFAULT_API_ENDPOINT
   ttl:             86400,
   enabledPatterns: ALL_PATTERN_IDS,
   customRules:     [],
@@ -636,7 +636,7 @@ $('saveBtn').addEventListener('click', async () => {
 // ─── Reset (the form only; sites keep their own state) ────────────────────────
 
 $('resetBtn').addEventListener('click', () => {
-  applyForm({ ...DEFAULTS, apiEndpoint: '' });
+  applyForm(DEFAULTS);
   hideTofuPanel();
   renderKeyBadge();
   showSaveStatus('Defaults restored — press Save settings to keep them');

@@ -39,6 +39,8 @@ const editorsJs = buildSync({
 
 // Added by the right-click menu in the options test; granted up front like the custom hosts.
 const ADDED_HOST = 'chat.added.test';
+// A site SMP does not guard; its permission stands in for the activeTab grant of a menu click.
+const PLAIN_HOST = 'notes.plain.test';
 let server, context, extensionDir, sw;
 const sent = []; // { host, path, body }
 
@@ -147,7 +149,7 @@ test.before(async () => {
   // Custom sites need a granted host permission; a test cannot click Chrome's permission prompt,
   // so the copy declares the test hosts up front. Everything else is the shipped extension.
   const manifest = JSON.parse(readFileSync(join(extensionDir, 'manifest.json'), 'utf8'));
-  manifest.host_permissions = [...CUSTOM_HOSTS.map(h => `https://${h}/*`), `https://${ADDED_HOST}/*`, 'https://127.0.0.1/*'];
+  manifest.host_permissions = [...CUSTOM_HOSTS.map(h => `https://${h}/*`), `https://${ADDED_HOST}/*`, `https://${PLAIN_HOST}/*`, 'https://127.0.0.1/*'];
   writeFileSync(join(extensionDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
 
   context = await chromium.launchPersistentContext('', {
@@ -806,3 +808,120 @@ const guardShadow = page => page.evaluate(() => !!document.querySelector('#secno
   }
 });
 
+
+// ── Right-click "Encrypt selected text" ─────────────────────────────────────────────────────
+const CHOSEN = 'Pier 39 gate'; // nothing the detector flags: only the user's choice makes it a secret
+const CHOSEN_LINE = `meet me by the ${CHOSEN} tonight`;
+
+// Selects CHOSEN with the keyboard, as a user does, in the middle of the line.
+async function selectChosen(page) {
+  for (let i = 0; i < ' tonight'.length; i++) await page.keyboard.press('ArrowLeft');
+  for (let i = 0; i < CHOSEN.length; i++) await page.keyboard.press('Shift+ArrowLeft');
+}
+
+// What the menu click hands the service worker: the selected text and the frame Chrome reports,
+// the one whose document holds the editor (the page when no script reaches that frame).
+async function encryptFromMenu(page, editorSelector) {
+  await page.bringToFront();
+  return sw.evaluate(async ({ sel, text }) => {
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const frames = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, args: [sel],
+      func: s => !!document.querySelector(s) }).catch(() => []);
+    const frameId = frames.find(f => f.result)?.frameId ?? 0;
+    await encryptSelectionFromContextMenu({ menuItemId: 'smp-encrypt-selection', frameId, editable: true, selectionText: text }, tab);
+  }, { sel: editorSelector, text: CHOSEN });
+}
+
+const editorText = el => el.evaluate(el => (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT' ? el.value : el.innerText).replace(/\u00a0/g, ' '));
+
+async function waitForSecured(el, name) {
+  let text = '';
+  for (let i = 0; i < 300; i++) {
+    text = await editorText(el);
+    if (text.includes('{SC:0001}')) return text;
+    await new Promise(r => setTimeout(r, 100));
+  }
+  assert.fail(`${name}: the selection was not encrypted:\n${text}`);
+}
+
+async function assertChosenNote(name, all) {
+  assert.ok(!all.includes('Pier'), `${name}: the selected text left the page:\n${all}`);
+  const link = all.match(LINK_RE);
+  assert.ok(link, `${name}: SecNote link missing:\n${all}`);
+  const note = await server.viewNote(link[0].replace('&amp;', '&'));
+  assert.match(note.replace(/\u00a0/g, ' '), new RegExp(`^SC:0001 \\[Selected text\\]: ${CHOSEN}$`), `${name}: note`);
+}
+
+for (const svc of SERVICES.filter(s => !s.fallbackOnly && only({ name: `encrypt selection: ${s.name}` }))) {
+  test(`encrypt selection: ${svc.name}: the selected text becomes a SecNote link in the editor's model`, async () => {
+    const host = new URL(svc.url).host;
+    const { page, errors } = await openService(svc);
+    try {
+      // A handle, not the selector: CKEditor re-renders its root on typing and drops the mock's data-tid.
+      const editor = await (svc.editorFrame ? page.frameLocator(svc.editorFrame) : page).locator(svc.editor).elementHandle();
+      await typeMessage(page, svc, [CHOSEN_LINE]);
+      await selectChosen(page);
+      await encryptFromMenu(page, svc.editor);
+      const text = await waitForSecured(editor, svc.name);
+      assert.ok(text.includes('meet me by the {SC:0001} tonight'), `${svc.name}: the text around the selection changed:\n${text}`);
+      assert.match(text, LINK_RE, `${svc.name}: link missing in the editor:\n${text}`);
+      assert.ok(!text.includes('Pier'), text);
+
+      // Nothing left to secure: the send goes straight through, without the dialog.
+      await fillFields(page, svc);
+      const before = sent.length;
+      await triggerSend(page, svc);
+      const payloads = await waitForSent(before, host);
+      await page.waitForTimeout(500);
+      assert.equal(await guardShadow(page), false, `${svc.name}: the dialog opened for secured text`);
+      assert.equal(payloads.length, 1, `${svc.name}: expected one send, got ${payloads.length}`);
+      const raw = payloads.map(p => p.body).join('\n');
+      const all = raw.includes('%3A%2F%2F') ? decodeURIComponent(raw.replace(/\+/g, ' ')) : raw;
+      assert.match(all, /\{SC:0001\}/, all);
+      await assertChosenNote(svc.name, all);
+      const model = await page.evaluate(() => window.__model?.join('\n') ?? null);
+      if (model !== null) assert.ok(!model.includes('Pier') && LINK_RE.test(model), `${svc.name}: the editor's model:\n${model}`);
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+}
+
+(only({ name: 'encrypt selection' }) ? test : test.skip)('encrypt selection: on a site SMP does not guard, and nothing selected is refused', async () => {
+  const posted = [];
+  const page = await context.newPage();
+  await page.route(`https://${PLAIN_HOST}/**`, route => {
+    if (route.request().method() === 'POST') { posted.push(route.request().postData()); return route.fulfill({ body: '{}' }); }
+    return route.fulfill({ contentType: 'text/html', body: `<!doctype html><meta charset="utf-8"><textarea id="msg"></textarea>
+      <script>msg.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.defaultPrevented) {
+        e.preventDefault(); fetch('/api/send', { method: 'POST', body: msg.value }); msg.value = ''; } });</script>` });
+  });
+  try {
+    await page.goto(`https://${PLAIN_HOST}/`);
+    assert.equal(await page.evaluate(() => !!document.querySelector('#secnote-guard-host, [data-secnote-sensitive]')), false);
+    await page.click('#msg');
+    await page.keyboard.type(CHOSEN_LINE, { delay: 0 });
+    await selectChosen(page);
+    await encryptFromMenu(page, '#msg');
+    const text = await waitForSecured(page.locator('#msg'), PLAIN_HOST);
+    assert.ok(text.startsWith('meet me by the {SC:0001} tonight\nOne-time view of secrets: https://'), text);
+
+    // The caret is collapsed now: the bridge refuses and changes nothing.
+    const refused = await sw.evaluate(async () => {
+      const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      return chrome.tabs.sendMessage(tab.id, { action: 'encryptSelection' }, { frameId: 0 });
+    });
+    assert.deepEqual([refused.success, /Select the text/.test(refused.error)], [false, true], JSON.stringify(refused));
+    assert.equal(await editorText(page.locator('#msg')), text);
+
+    // The guard stays idle here: the page sends as it would without SMP.
+    await page.keyboard.press('Enter');
+    for (let i = 0; i < 100 && !posted.length; i++) await page.waitForTimeout(100);
+    assert.equal(await guardShadow(page), false);
+    assert.equal(posted.length, 1);
+    await assertChosenNote(PLAIN_HOST, posted[0]);
+  } finally {
+    await page.close();
+  }
+});

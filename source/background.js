@@ -30,6 +30,11 @@ const PUBKEY_RE = KEY_RE;
 const B64U_RE = /^[A-Za-z0-9_-]*$/;
 const CHALLENGE_RE = /^[A-Za-z0-9_-]{32}$/;
 const TRUSTED_API_KEYS_KEY = 'trustedApiKeys';
+// The project's own SecNote instance: on by default, its signing key pinned in the code (no TOFU).
+const DEFAULT_API_ENDPOINT = 'https://notes.pwn-all.com';
+const DEFAULT_API_PUBKEY = 'f-yi4ogR3hGaQZ3MlWoncdkpWvAzoEmsSiVRUDDFwjw';
+// A user who never trusted a server gets the default one; a forgotten key stays forgotten.
+const TRUSTED_KEYS_DEFAULT = { [TRUSTED_API_KEYS_KEY]: { [DEFAULT_API_ENDPOINT]: DEFAULT_API_PUBKEY } };
 const CUSTOM_CONTENT_SCRIPT_ID_PREFIX = 'secnote-custom-';
 const CUSTOM_INTERCEPTOR_SCRIPT_ID = `${CUSTOM_CONTENT_SCRIPT_ID_PREFIX}interceptor`;
 const CUSTOM_BRIDGE_SCRIPT_ID = `${CUSTOM_CONTENT_SCRIPT_ID_PREFIX}bridge`;
@@ -62,6 +67,7 @@ const BUILTIN_SITES = [
 ];
 const BUILTIN_SITE_IDS = BUILTIN_SITES.map(site => site.id);
 const ADD_SITE_MENU_ID = 'smp-add-site';
+const ENCRYPT_MENU_ID = 'smp-encrypt-selection';
 
 const ALL_PATTERN_IDS = [
   'private_key',
@@ -110,7 +116,7 @@ const AUTO_ENABLE_NEW_PATTERN_IDS = ['language_agnostic_credential', 'high_entro
 const LEGACY_DEFAULT_PATTERN_IDS = ALL_PATTERN_IDS.filter(id => !AUTO_ENABLE_NEW_PATTERN_IDS.includes(id));
 
 const DEFAULTS = {
-  apiEndpoint: '',
+  apiEndpoint: DEFAULT_API_ENDPOINT,
   ttl: DEFAULT_TTL,
   enabledPatterns: ALL_PATTERN_IDS,
   customRules: [],
@@ -672,7 +678,7 @@ function refreshCustomContentScripts() {
 
 async function getTrustedPubkey(apiEndpoint) {
   const endpoint = normalizeApiEndpoint(apiEndpoint);
-  const data = await storageGet({ [TRUSTED_API_KEYS_KEY]: {} });
+  const data = await storageGet(TRUSTED_KEYS_DEFAULT);
   const map = data[TRUSTED_API_KEYS_KEY];
   if (!map || typeof map !== 'object' || Array.isArray(map)) return null;
   return normalizePubkeyB64(map[endpoint]);
@@ -682,7 +688,7 @@ async function saveTrustedPubkey(apiEndpoint, pubkeyB64) {
   const endpoint = normalizeApiEndpoint(apiEndpoint);
   const pubkey = normalizePubkeyB64(pubkeyB64);
   if (!pubkey) throw new Error('invalid server public key');
-  const data = await storageGet({ [TRUSTED_API_KEYS_KEY]: {} });
+  const data = await storageGet(TRUSTED_KEYS_DEFAULT);
   const map = data[TRUSTED_API_KEYS_KEY] && typeof data[TRUSTED_API_KEYS_KEY] === 'object'
     ? data[TRUSTED_API_KEYS_KEY]
     : {};
@@ -691,7 +697,7 @@ async function saveTrustedPubkey(apiEndpoint, pubkeyB64) {
 
 async function removeTrustedPubkey(apiEndpoint) {
   const endpoint = normalizeApiEndpoint(apiEndpoint);
-  const data = await storageGet({ [TRUSTED_API_KEYS_KEY]: {} });
+  const data = await storageGet(TRUSTED_KEYS_DEFAULT);
   const map = data[TRUSTED_API_KEYS_KEY] && typeof data[TRUSTED_API_KEYS_KEY] === 'object'
     ? { ...data[TRUSTED_API_KEYS_KEY] }
     : {};
@@ -700,7 +706,7 @@ async function removeTrustedPubkey(apiEndpoint) {
 }
 
 async function getAllTrustedKeys() {
-  const data = await storageGet({ [TRUSTED_API_KEYS_KEY]: {} });
+  const data = await storageGet(TRUSTED_KEYS_DEFAULT);
   const map = data[TRUSTED_API_KEYS_KEY];
   if (!map || typeof map !== 'object' || Array.isArray(map)) return [];
   return Object.entries(map)
@@ -1000,10 +1006,11 @@ async function addCustomSite(host, tabId) {
 
 // Frames that already run the guard (the rule was only switched off) are skipped; a frame of another
 // site gets it too but stays idle there, as no rule matches.
-async function injectGuardNow(tabId) {
+async function injectGuardNow(tabId, frameId = null) {
   if (!chrome.scripting?.executeScript) return;
   const probes = await chrome.scripting.executeScript({
-    target: { tabId, allFrames: true }, func: () => !!globalThis.SecNoteSecretDetector,
+    target: frameId === null ? { tabId, allFrames: true } : { tabId, frameIds: [frameId] },
+    func: () => !!globalThis.SecNoteSecretDetector,
   }).catch(() => []);
   const frameIds = probes.filter(r => r.result === false).map(r => r.frameId);
   if (!frameIds.length) return;
@@ -1079,12 +1086,32 @@ function addSiteFromContextMenu(info, tab) {
 function createContextMenu() {
   if (!chrome.contextMenus?.create) return;
   chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({ id: ENCRYPT_MENU_ID, title: 'Encrypt selected text (SMP)', contexts: ['editable'] });
     chrome.contextMenus.create({ id: ADD_SITE_MENU_ID, title: 'Protect messages on this site (SMP)', contexts: ['editable'] });
   });
 }
 
+// ─── Right-click "Encrypt selected text" ─────────────────────────────────────
+
+// The click's activeTab grant lets the guard into a frame of a site that is not guarded; there it
+// stays idle (no rule matches) and only does this replacement.
+async function encryptSelectionFromContextMenu(info, tab) {
+  const tabId = tab?.id;
+  if (!Number.isInteger(tabId)) return;
+  if (!info.selectionText) return showPageToast(tabId, 'Select the text to encrypt first, then right-click it.');
+  const ask = async frameId => {
+    await injectGuardNow(tabId, frameId);
+    return chrome.tabs.sendMessage(tabId, { action: 'encryptSelection' }, { frameId }).catch(() => null);
+  };
+  const frameId = Number.isInteger(info.frameId) ? info.frameId : 0;
+  // A frame no script runs in (Proton's sandboxed mail body) is reached from its page.
+  const resp = (await ask(frameId)) || (frameId !== 0 ? await ask(0) : null);
+  if (!resp?.success) await showPageToast(tabId, `SMP could not encrypt the text: ${resp?.error || 'this page cannot be changed.'}`);
+}
+
 chrome.contextMenus?.onClicked.addListener((info, tab) => {
   if (info.menuItemId === ADD_SITE_MENU_ID) addSiteFromContextMenu(info, tab).catch(() => {});
+  if (info.menuItemId === ENCRYPT_MENU_ID) encryptSelectionFromContextMenu(info, tab).catch(() => {});
 });
 
 chrome.runtime.onInstalled.addListener(() => {

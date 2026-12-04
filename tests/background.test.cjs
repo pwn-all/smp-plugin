@@ -193,6 +193,73 @@ test('CWE-346 / CWE-940: privileged actions are refused from content scripts and
   assert.equal(keys.success, true);
 });
 
+test('the project instance is the default server, its key pinned; a forgotten key stays forgotten', async () => {
+  const DEFAULT = 'https://notes.pwn-all.com';
+  const KEY = 'f-yi4ogR3hGaQZ3MlWoncdkpWvAzoEmsSiVRUDDFwjw';
+  const plain = x => JSON.parse(JSON.stringify(x));
+  const bg = loadBackground();
+  assert.equal((await bg.send({ action: 'getSettings' })).apiEndpoint, DEFAULT);
+  assert.equal(bg.normalizePubkeyB64(KEY), KEY);
+  assert.equal(await bg.getTrustedPubkey(`${DEFAULT}/`), KEY);
+  assert.deepEqual(plain((await bg.send({ action: 'getTrustedKeys' })).keys), [{ endpoint: DEFAULT, pubkey: KEY }]);
+
+  // Trusting another server keeps the default one; forgetting the default one is kept.
+  assert.equal((await bg.send({ action: 'trustPubkey', endpoint: 'https://notes.example.com', pubkey: 'A'.repeat(43) })).success, true);
+  assert.deepEqual(plain(bg.store.trustedApiKeys), { [DEFAULT]: KEY, 'https://notes.example.com': 'A'.repeat(43) });
+  assert.equal((await bg.send({ action: 'removeTrustedKey', endpoint: DEFAULT })).success, true);
+  assert.equal(await bg.getTrustedPubkey(DEFAULT), null);
+
+  // A server the user cleared or chose, and keys trusted before, are left as they are.
+  assert.equal((await loadBackground({ stored: { apiEndpoint: '' } }).send({ action: 'getSettings' })).apiEndpoint, '');
+  const own = loadBackground({ stored: { apiEndpoint: 'https://notes.example.com', trustedApiKeys: { 'https://notes.example.com': 'A'.repeat(43) } } });
+  assert.equal((await own.send({ action: 'getSettings' })).apiEndpoint, 'https://notes.example.com');
+  assert.equal(await own.getTrustedPubkey(DEFAULT), null);
+});
+
+test('right-click "Encrypt selected text": asks the clicked frame, else its page, and shows what went wrong', async () => {
+  const bg = loadBackground();
+  const menu = [];
+  bg.chrome.contextMenus = { removeAll: cb => cb(), create: item => menu.push(`${item.id}:${item.contexts}`) };
+  bg.createContextMenu();
+  assert.deepEqual(menu, ['smp-encrypt-selection:editable', 'smp-add-site:editable']);
+
+  let calls, toasts, bridges; // bridges: frameId → the bridge's answer in that frame
+  bg.chrome.scripting = {
+    insertCSS: async () => {},
+    executeScript: async ({ target, args, files }) => {
+      if (args) { toasts.push(args[0]); return []; }
+      if (files) { calls.push(`inject ${target.frameIds}`); return []; }
+      return target.frameIds.map(frameId => ({ frameId, result: bridges.has(frameId) }));
+    },
+  };
+  bg.chrome.tabs = {
+    sendMessage: async (tabId, msg, { frameId }) => {
+      assert.deepEqual([tabId, msg.action], [7, 'encryptSelection']);
+      calls.push(`ask ${frameId}`);
+      if (!bridges.has(frameId)) throw new Error('Could not establish connection. Receiving end does not exist.');
+      return bridges.get(frameId);
+    },
+  };
+  const click = async (info, frames) => {
+    calls = []; toasts = []; bridges = new Map(frames);
+    await bg.encryptSelectionFromContextMenu({ menuItemId: 'smp-encrypt-selection', editable: true, selectionText: 'hunter2', ...info }, { id: 7 });
+    return { calls: calls.filter((c, i) => calls.indexOf(c) === i), toasts };
+  };
+
+  // A guarded frame answers itself.
+  assert.deepEqual(await click({ frameId: 3 }, [[3, { success: true }]]), { calls: ['ask 3'], toasts: [] });
+  // Proton's sandboxed mail body runs no script: its page reaches the editor.
+  assert.deepEqual(await click({ frameId: 5 }, [[0, { success: true }]]), { calls: ['inject 5', 'ask 5', 'ask 0'], toasts: [] });
+  // A site that is not guarded gets the guard first (the click's activeTab grant).
+  assert.deepEqual((await click({ frameId: 0 }, [])).calls, ['inject 0', 'ask 0']);
+  // The bridge's own reason is shown on the page.
+  const refused = await click({ frameId: 0 }, [[0, { success: false, error: 'Select the text to encrypt in a message field first.' }]]);
+  assert.match(refused.toasts.join(), /could not encrypt the text: Select the text/);
+  // Nothing selected: no page is touched.
+  assert.deepEqual(await click({ frameId: 0, selectionText: '' }, [[0, { success: true }]]),
+    { calls: [], toasts: ['Select the text to encrypt first, then right-click it.'] });
+});
+
 const live = serverBinary() ? test : test.skip;
 
 live('creates notes on a real SecNote server that the recipient can open', async t => {
@@ -207,6 +274,7 @@ live('creates notes on a real SecNote server that the recipient can open', async
   assert.equal(probe.pinMatch, 'match');
   assert.deepEqual([probe.bits, probe.rounds], [2, 3]);
 
+  bg.store.apiEndpoint = ''; // the user cleared the default server
   const untrusted = await bg.send({ action: 'secureText', text: 'x' });
   assert.match(untrusted.error, /API endpoint not configured/);
   bg.store.apiEndpoint = server.endpoint;

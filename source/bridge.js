@@ -858,7 +858,11 @@ window.addEventListener('message', async e => {
 
 // ─── Manual scan from popup (works on any site, not gated by isActiveSite) ───
 
-chrome.runtime.onMessage.addListener((msg) => {
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg.action === 'encryptSelection') {
+    encryptSelection().then(sendResponse, err => sendResponse({ success: false, error: err?.message || 'Unknown error' }));
+    return true;
+  }
   if (msg.action === 'manualScan') {
     const editor =
       resolveEditorElement(deepActiveElement()) ||
@@ -1658,6 +1662,46 @@ async function autoReplaceAll(editor, secrets) {
     hideButtonProgress();
     scanInProgress = false;
     pendingSend = null;
+  }
+}
+
+// ─── Encrypt the selection (right-click → Encrypt selected text) ──────────────
+
+// The text the user selected inside the field, trimmed; '' when nothing in it is selected.
+function selectedEditorText(editor) {
+  if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
+    return editor.value.slice(editor.selectionStart ?? 0, editor.selectionEnd ?? 0).trim();
+  }
+  // The editor's own document or shadow root: the window's selection stops at a shadow host.
+  const sel = editor.getRootNode().getSelection?.();
+  if (!sel?.rangeCount || !editor.contains(sel.getRangeAt(0).commonAncestorContainer)) return '';
+  return sel.toString().trim();
+}
+
+// The user marks the selection a secret. Every copy of it in the field is replaced, like a
+// detected secret: the editor replacement and the network fallback both work by value.
+async function encryptSelection() {
+  const editor = resolveEditorElement(deepActiveElement());
+  const value = editor ? selectedEditorText(editor) : '';
+  if (!value) return { success: false, error: 'Select the text to encrypt in a message field first.' };
+  if (scanInProgress) return { success: false, error: 'SMP is busy, try again in a moment.' };
+  const text = getEditorText(editor);
+  const secrets = [];
+  for (let i = text.indexOf(value); i !== -1; i = text.indexOf(value, i + value.length)) {
+    secrets.push({ value, start: i, end: i + value.length, type: 'Selected text' });
+  }
+  if (!secrets.length) return { success: false, error: 'Select text within one paragraph.' };
+  scanInProgress = true;
+  try {
+    const { numbered, bundleText } = buildBundle(secrets, text);
+    const resp = await secureOne(bundleText, settings?.ttl);
+    if (!resp?.success) return { success: false, error: resp?.error || 'No response from the extension.' };
+    if (!(await applyBundleToEditorAsync(editor, numbered, resp.url))) {
+      return { success: false, error: `The text was not replaced (${editor.dataset.secnoteLastReplaceError || 'editor refused'}).` };
+    }
+    return { success: true };
+  } finally {
+    scanInProgress = false;
   }
 }
 

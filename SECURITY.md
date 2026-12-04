@@ -78,6 +78,8 @@ On first connection to a new SecNote endpoint the extension:
 
 Users may revoke trust and re-pin a new key through Settings → Trusted servers.
 
+The default server, `https://notes.pwn-all.com`, skips the first use: its key `f-yi4ogR3hGaQZ3MlWoncdkpWvAzoEmsSiVRUDDFwjw` ships in `background.js` as the trusted key of a user who has not trusted any server yet. A key the user forgets in Settings stays forgotten; a user who trusted other servers before adds this one by TOFU.
+
 ### Optional pubkey pinning in links
 
 When **Pin pubkey** is enabled, the server's Ed25519 public key is embedded in every generated SecNote URL. A receiving client can verify that the ciphertext was served by the expected key, detecting a server substitution attack.

@@ -6,7 +6,7 @@
 
 **Automatically replaces raw secrets in chats with encrypted SecNote links.**
 
-[![Version](https://img.shields.io/badge/version-2.0.0-blue?style=flat-square)](source/manifest.json)
+[![Version](https://img.shields.io/badge/version-2.1.0-blue?style=flat-square)](source/manifest.json)
 [![Manifest V3](https://img.shields.io/badge/Manifest-V3-brightgreen?style=flat-square&logo=googlechrome)](https://developer.chrome.com/docs/extensions/mv3/)
 [![Chrome 137+](https://img.shields.io/badge/Chrome-137%2B-yellow?style=flat-square&logo=googlechrome)](https://www.google.com/chrome/)
 [![E2E Encrypted](https://img.shields.io/badge/E2E-AES--256--GCM-red?style=flat-square&logo=gnuprivacyguard)]()
@@ -34,6 +34,8 @@ Generated SecNote URLs are bearer secrets until first successful view or expiry.
 | **Ed25519 response verification** | Every response must carry an `x-secnote-sig-v2` signature bound to the request (method, path, fresh request id, body hash); TOFU trust model; optional pubkey pinning in every link |
 | **Proof-of-Work** | Memory-hard Argon2id proof-of-work (`argon2id-leading-zero-bits`, ≈1 s on a desktop at the server defaults) solved in the service worker before note creation |
 | **Custom sites** | Right-click a message field on any HTTPS site (or localhost) → **Protect messages on this site (SMP)**: the site is guarded at once, no reload |
+| **Encrypt selected text** | Select any text in a message field, right-click → **Encrypt selected text (SMP)**: it becomes a `{SC:0001}` placeholder and a SecNote link in place, also text the detector does not flag and on sites SMP does not guard (the click's `activeTab` grant); every copy of that text in the field is replaced |
+| **Ready to use** | The project's SecNote server `https://notes.pwn-all.com` is the default, its signing key pinned in the extension: no setup needed. Any other SecNote server can be set in Settings |
 | **Auto-replace mode** | Skip the confirmation dialog and replace silently on every send |
 
 ---
@@ -164,11 +166,14 @@ The SMP icon will appear in the toolbar.
 
 ### Configuration
 
+SMP works out of the box with the project's server `https://notes.pwn-all.com`; its key `f-yi4ogR3hGaQZ3MlWoncdkpWvAzoEmsSiVRUDDFwjw` is pinned in the extension, so no trust step is needed. To use your own server:
+
 1. Click the SMP icon → **Settings**
 2. Enter your **SecNote server** and click **Test connection**
 3. Check the server's public key and choose **Trust this server** (TOFU); the **!** next to the server shows the trusted key later
 4. Pick the **link lifetime** (12h / 24h) and **Save settings**
 5. To guard another site, right-click its message field and choose **Protect messages on this site (SMP)**. In **Sites**, a click on a site switches it off or on; a custom site's bin removes it
+6. To turn any text into a secret by hand, select it in a message field, right-click and choose **Encrypt selected text (SMP)**
 
 ---
 
@@ -178,8 +183,8 @@ The SMP icon will appear in the toolbar.
 |---|---|
 | `storage` | Persist settings across sessions via `chrome.storage.sync` |
 | `scripting` | Dynamically inject content scripts into custom user-defined sites |
-| `contextMenus` | The **Protect messages on this site (SMP)** item on editable fields |
-| `activeTab` | Start guarding the tab where that item was chosen, without a reload, and show a short confirmation there |
+| `contextMenus` | The **Encrypt selected text (SMP)** and **Protect messages on this site (SMP)** items on editable fields |
+| `activeTab` | Replace the selection, or start guarding the tab where an item was chosen, without a reload, and show a short message there |
 | `https://*/*` *(optional)* | Required only when a custom site is added |
 | `http://localhost/*` *(optional)* | Testing against a local SecNote server |
 | `http://127.0.0.1/*` *(optional)* | Testing against a local SecNote server |
@@ -221,7 +226,7 @@ The extension never reads cookies, browsing history, or any content beyond the t
 
 | Setting | Default | Description |
 |---|---|---|
-| API Endpoint | — | SecNote server base URL |
+| API Endpoint | `https://notes.pwn-all.com` | SecNote server base URL; the default server's key is pinned in the extension (forgetting it in Settings is kept) |
 | Link lifetime | 24 h | Maximum note lifetime before server auto-deletes; first successful view deletes earlier |
 | Pin pubkey | on | Embed server public key in every generated link so recipients can verify |
 | Auto-replace | off | Skip the confirmation dialog |
@@ -253,7 +258,7 @@ docker compose -f tests/live/mail.compose.yml up -d  # optional: Roundcube + Gre
 ROUNDCUBE_URL=http://127.0.0.1:18000 npm run test:live  # adds Roundcube compose with real SMTP delivery
 ```
 
-`npm run test:e2e` serves mock chat apps under the real hostnames (Slack, Discord with its message edit box and server search, Telegram Web K and A with their photo caption dialogs, Teams, WhatsApp Web, Google Chat (also in a Gmail frame), LinkedIn messaging with "Press Enter to Send" and with the default "Click Send" (where an Enter after a secret secures the text in place and only Send sends), Proton Mail's RoosterJS composer in a sandboxed `about:blank` iframe, Gmail's compose window whose buttons act on mouseup, Outlook `/owa/` with To and Subject), account and sign-in forms (Discord password change, Telegram 2FA password with "show password") and a settings form with e-mail, phone, password, API key, webhook secret and one-time-code fields, and as custom sites (Mattermost-style textarea, ProseMirror prompt, Lexical, a forum `<form>`, an iframe composer, a keystroke-model editor, a webmail compose in a modal `<dialog>` whose Send is an `<a>` link, VK Messenger's `<span>` composer next to its search box and a Send button that records voice while empty, a chat web component with its composer in a shadow root, an AI chat `<textarea role=combobox>`, a Quill prompt whose app handles paste itself). Mail composers are typed with a plain Enter between lines, as people type them, and must not open the dialog until Send. A separate case checks that bold text keeps its formatting. Each one is built on the editor engine the real app uses (Quill, Slate, CKEditor 5, Lexical, RoosterJS, ProseMirror, React). The test captures what actually leaves the page (fetch, XHR, WebSocket, worker, form post) and checks that no raw secret is in it, that the app's own editor model holds none either (not only the network fallback hiding it), that the text is not duplicated, and that the SecNote link in it opens to the original secrets. `ONLY=<name>[,<name>]` runs a subset, `HEADED=1` shows the browser.
+`npm run test:e2e` serves mock chat apps under the real hostnames (Slack, Discord with its message edit box and server search, Telegram Web K and A with their photo caption dialogs, Teams, WhatsApp Web, Google Chat (also in a Gmail frame), LinkedIn messaging with "Press Enter to Send" and with the default "Click Send" (where an Enter after a secret secures the text in place and only Send sends), Proton Mail's RoosterJS composer in a sandboxed `about:blank` iframe, Gmail's compose window whose buttons act on mouseup, Outlook `/owa/` with To and Subject), account and sign-in forms (Discord password change, Telegram 2FA password with "show password") and a settings form with e-mail, phone, password, API key, webhook secret and one-time-code fields, and as custom sites (Mattermost-style textarea, ProseMirror prompt, Lexical, a forum `<form>`, an iframe composer, a keystroke-model editor, a webmail compose in a modal `<dialog>` whose Send is an `<a>` link, VK Messenger's `<span>` composer next to its search box and a Send button that records voice while empty, a chat web component with its composer in a shadow root, an AI chat `<textarea role=combobox>`, a Quill prompt whose app handles paste itself). The same services check **Encrypt selected text**: a phrase the detector does not flag is selected with the keyboard in the middle of a line and encrypted from the menu handler, and the editor's model, what is sent and the note are checked; also on a site SMP does not guard. Mail composers are typed with a plain Enter between lines, as people type them, and must not open the dialog until Send. A separate case checks that bold text keeps its formatting. Each one is built on the editor engine the real app uses (Quill, Slate, CKEditor 5, Lexical, RoosterJS, ProseMirror, React). The test captures what actually leaves the page (fetch, XHR, WebSocket, worker, form post) and checks that no raw secret is in it, that the app's own editor model holds none either (not only the network fallback hiding it), that the text is not duplicated, and that the SecNote link in it opens to the original secrets. `ONLY=<name>[,<name>]` runs a subset, `HEADED=1` shows the browser.
 
 `npm run test:live` loads the extension the same way on public pages, each added as a custom site: editor demos (each with a Send button that reads the editor's model), Gemini, Duck.ai, HuggingChat and assistant-ui logged out, Deep Chat, Bot Framework Web Chat, Nextcloud Talk's composer, Element's Matrix Rich Text Editor demo, the SnappyMail webmail demo, and test forms. With `ROUNDCUBE_URL` set it also composes in Roundcube (plain text and HTML/TinyMCE), sends through the local GreenMail SMTP server of `tests/live/mail.compose.yml`, and reads each MIME part of the delivered mail back from GreenMail's API. Requests and WebSocket messages that could carry typed text are answered in the browser and never reach the sites. Public pages change; a `harness:` failure means the page needs a look.
 

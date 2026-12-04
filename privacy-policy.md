@@ -1,7 +1,7 @@
 # Privacy Policy — Secure Messages Plugin
 
 **Extension ID:** jemiilpiknbpngahejaoiangkjenajjb  
-**Last updated:** 2026-06-01
+**Last updated:** 2026-12-04
 
 ---
 
@@ -9,7 +9,7 @@
 
 Secure Messages Plugin (SMP) is a Chrome extension that detects passwords, API keys, tokens, and other secrets in web-based messaging apps and replaces them with end-to-end encrypted [SecNote](https://github.com/pwn-all/secure-notes) links before sending. Source code is available at [github.com/pwn-all/smp-plugin](https://github.com/pwn-all/smp-plugin).
 
-The developer of this extension **does not operate any servers, does not collect any user data, and does not receive any telemetry or analytics** from the extension.
+The developer of this extension **does not collect any user data and does not receive any telemetry or analytics** from the extension. The developer operates one SecNote server, `https://notes.pwn-all.com`, which the extension uses by default (section 2.2); it receives only encrypted notes it cannot decrypt.
 
 ---
 
@@ -25,13 +25,13 @@ When a user types in a supported messaging application (Slack, Discord, Telegram
 
 ### 2.2 Encrypted secret — sent to the user's own SecNote server
 
-When the user chooses to protect a detected secret, the extension:
+When the user chooses to protect a detected secret, or selects text and chooses **Encrypt selected text (SMP)**, the extension:
 
 1. **Encrypts the secret locally** using AES-256-GCM with a randomly generated key.
-2. Sends only the **encrypted ciphertext** (blob) to the SecNote server URL that the **user themselves configures** in the extension settings.
+2. Sends only the **encrypted ciphertext** (blob) to the SecNote server set in the extension settings: by default `https://notes.pwn-all.com`, operated by the developer, or any server the user sets instead.
 3. The **decryption key is never sent to the server** — it is embedded only in the URL fragment (`#key`), which browsers never include in HTTP requests.
 
-The SecNote server is **self-hosted** by the user or their organisation. The developer of this extension has no access to it, no visibility into what is stored there, and no control over its data-retention practices. Users should review the privacy policy of the SecNote instance they choose to use.
+Whichever server is used, it stores only ciphertext and never receives the decryption key, so neither the developer nor the server operator can read the protected text. The SecNote server software deletes a note on its first successful view, or when its lifetime (12 h or 24 h) ends. Like any web server, the server sees the network address of the browser that connects to it. A server the user sets instead of the default one is under the control of its own operator; users should review that operator's privacy policy.
 
 The extension uses `credentials: 'omit'` and `referrerPolicy: 'no-referrer'` for all network requests, so no cookies or referrer headers are sent.
 
@@ -41,7 +41,7 @@ The following configuration data is stored in `chrome.storage.sync`:
 
 | Setting | Purpose |
 |---|---|
-| API endpoint URL | Address of the user's SecNote server |
+| API endpoint URL | Address of the SecNote server (default `https://notes.pwn-all.com`) |
 | Default TTL | Note expiry preference (12 h or 24 h) |
 | Enabled detection patterns | Which secret types to scan for |
 | Custom site rules | User-defined messaging sites and input selectors |
@@ -64,7 +64,7 @@ This data is synced across the user's Chrome installations via their own Google 
 
 ## 4. Third-Party Services
 
-The extension communicates **only** with the SecNote server URL entered by the user. No data is sent to any third-party analytics, advertising, or tracking service.
+The extension communicates **only** with the SecNote server set in its settings (by default `https://notes.pwn-all.com`). No data is sent to any third-party analytics, advertising, or tracking service.
 
 ---
 
@@ -74,8 +74,8 @@ The extension communicates **only** with the SecNote server URL entered by the u
 |---|---|
 | `storage` | Save user settings via `chrome.storage.sync` |
 | `scripting` | Inject content scripts into user-configured custom sites |
-| `contextMenus` | Show **Protect messages on this site (SMP)** when the user right-clicks a text field |
-| `activeTab` | After that click only: start protecting the current tab without a reload and show a short confirmation in it |
+| `contextMenus` | Show **Encrypt selected text (SMP)** and **Protect messages on this site (SMP)** when the user right-clicks a text field |
+| `activeTab` | After such a click only: replace the selected text with a SecNote link, or start protecting the current tab without a reload, and show a short message in it |
 | `optional_host_permissions` (all https, localhost) | Allow the user to add custom messaging sites at runtime |
 
 Built-in content scripts run only on the explicitly listed messaging platforms (Slack, Discord, Telegram Web, Teams, WhatsApp Web, Gmail, Google Chat, LinkedIn messaging, Proton Mail, Outlook Web App).
