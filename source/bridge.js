@@ -863,6 +863,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     encryptSelection().then(sendResponse, err => sendResponse({ success: false, error: err?.message || 'Unknown error' }));
     return true;
   }
+  // The service worker's share of the work for this tab's note (see solvePoW in background.js).
+  if (msg.action === 'solvePow') {
+    solvePowNonces(Uint8Array.from(msg.salt), msg.init).then(n => sendResponse(Array.from(n)), () => sendResponse(null));
+    return true;
+  }
   if (msg.action === 'manualScan') {
     const editor =
       resolveEditorElement(deepActiveElement()) ||
@@ -1076,7 +1081,7 @@ function escHtml(s) {
     .replace(/'/g, '&#39;');
 }
 
-function showModal(secrets, editor, targetDoc = document) {
+function showModal(secrets, editor, targetDoc = document, error = null) {
   hideModal();
   const ttl = settings?.ttl ?? 86400;
 
@@ -1099,6 +1104,7 @@ function showModal(secrets, editor, targetDoc = document) {
   const progress    = shadow.getElementById('progress');
   const progressMsg = shadow.getElementById('progressMsg');
   const errorBox    = shadow.getElementById('errorBox');
+  if (error) { errorBox.textContent = `Error: ${error}`; errorBox.classList.add('visible'); }
   const checkboxes  = [...shadow.querySelectorAll('.secrets-list input[type=checkbox]')];
   loadAppIcon(shadow.getElementById('appIcon'));
 
@@ -1644,7 +1650,7 @@ async function autoReplaceAll(editor, secrets) {
     const { numbered, bundleText } = buildBundle(secrets, getEditorText(editor));
     const resp = await secureOne(bundleText, ttl);
     if (!resp?.success) {
-      showModal(secrets, editor);
+      showModal(secrets, editor, document, resp?.error || 'No response from the extension.');
       return;
     }
     const replaced = await applyBundleToEditorAsync(editor, numbered, resp.url);

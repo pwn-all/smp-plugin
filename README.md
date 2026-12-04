@@ -6,7 +6,7 @@
 
 **Automatically replaces raw secrets in chats with encrypted SecNote links.**
 
-[![Version](https://img.shields.io/badge/version-2.1.0-blue?style=flat-square)](source/manifest.json)
+[![Version](https://img.shields.io/badge/version-2.1.1-blue?style=flat-square)](source/manifest.json)
 [![Manifest V3](https://img.shields.io/badge/Manifest-V3-brightgreen?style=flat-square&logo=googlechrome)](https://developer.chrome.com/docs/extensions/mv3/)
 [![Chrome 137+](https://img.shields.io/badge/Chrome-137%2B-yellow?style=flat-square&logo=googlechrome)](https://www.google.com/chrome/)
 [![E2E Encrypted](https://img.shields.io/badge/E2E-AES--256--GCM-red?style=flat-square&logo=gnuprivacyguard)]()
@@ -32,7 +32,7 @@ Generated SecNote URLs are bearer secrets until first successful view or expiry.
 | **AES-256-GCM encryption** | The key lives in the recipient URL fragment — never sent to the SecNote server during note retrieval |
 | **One-time view** | The original unmodified SecNote server software deletes the note on first successful retrieval; configurable TTL (12 h or 24 h) |
 | **Ed25519 response verification** | Every response must carry an `x-secnote-sig-v2` signature bound to the request (method, path, fresh request id, body hash); TOFU trust model; optional pubkey pinning in every link |
-| **Proof-of-Work** | Memory-hard Argon2id proof-of-work (`argon2id-leading-zero-bits`, ≈1 s on a desktop at the server defaults) solved in the service worker before note creation |
+| **Proof-of-Work** | Memory-hard Argon2id proof-of-work (`argon2id-leading-zero-bits`, ≈1 s on a desktop at the server defaults) solved in the tab the note is made from (the service worker only if the tab cannot answer) before note creation |
 | **Custom sites** | Right-click a message field on any HTTPS site (or localhost) → **Protect messages on this site (SMP)**: the site is guarded at once, no reload |
 | **Encrypt selected text** | Select any text in a message field, right-click → **Encrypt selected text (SMP)**: it becomes a `{SC:0001}` placeholder and a SecNote link in place, also text the detector does not flag and on sites SMP does not guard (the click's `activeTab` grant); every copy of that text in the field is replaced |
 | **Ready to use** | The project's SecNote server `https://notes.pwn-all.com` is the default, its signing key pinned in the extension: no setup needed. Any other SecNote server can be set in Settings |
@@ -134,7 +134,8 @@ but they do receive the SecNote bearer URL until it is viewed or expires
 | `bridge.js` | Isolated (content script) | UI modal, editor detection, send interception, cross-frame coordination |
 | `interceptor.js` | MAIN (page context) | Network interception, request-body patching, Lexical editor integration |
 | `dist/secretDetector.js` | Isolated | Compiled secret-detection engine (40 patterns + entropy). Chromium injects a content-script file once per frame, so it runs only next to `bridge.js`; `bridge.js` marks a composer that holds a secret with `data-secnote-sensitive="1"` for `interceptor.js` |
-| `vendor/argon2.js` | Service worker | Argon2id in plain JavaScript, byte-identical copy of secure-notes `website/argon2.js` |
+| `vendor/argon2.js` | Service worker, isolated | Argon2id in plain JavaScript, byte-identical copy of secure-notes `website/argon2.js` |
+| `pow.js` | Service worker, isolated | The proof-of-work search. The service worker asks the guard's tab to run it: Chrome runs extension service workers at background priority (Efficiency mode on Windows), several times slower |
 | `popup.html/js` | Extension popup | Status display, quick-open settings, manual scan |
 | `options.html/js` | Extension options page | Server and its key, link lifetime, behavior, patterns, sites on/off |
 

@@ -289,6 +289,17 @@ live('creates notes on a real SecNote server that the recipient can open', async
   assert.equal(url.searchParams.get('pin'), server.pubkey);
   assert.equal(await server.viewNote(created.url), text);
   await assert.rejects(server.viewNote(created.url), /gone/); // one-time view
+
+  // From a page, the guard's tab solves the proof (as bridge.js does); a tab that cannot answer
+  // leaves it to the service worker.
+  const asked = [];
+  for (const answer of [msg => bg.solvePowNonces(Uint8Array.from(msg.salt), msg.init).then(n => Array.from(n)), async () => null]) {
+    bg.chrome.tabs = { sendMessage: async (tabId, msg, opts) => { asked.push([tabId, msg.action, opts.frameId]); return answer(msg); } };
+    const fromTab = await bg.send({ action: 'secureText', text: 'from a tab' }, { id: 'smp-test', tab: { id: 7 }, frameId: 3 });
+    assert.equal(fromTab.success, true, fromTab.error);
+    assert.equal(await server.viewNote(fromTab.url), 'from a tab');
+  }
+  assert.deepEqual(asked, [[7, 'solvePow', 3], [7, 'solvePow', 3]]);
 });
 
 live('rejects responses that are not v2-signed for this exact request', async t => {
@@ -319,9 +330,14 @@ live('rejects responses that are not v2-signed for this exact request', async t 
   } });
   assert.match((await legacy.send({ action: 'secureText', text: 'x' })).error, /signature missing/);
 
-  // A different trusted key (server restarted with a new SIGNING_KEY) is refused.
+  // A different trusted key (server restarted with a new SIGNING_KEY) is refused, and the user is
+  // told the key changed; Settings gets the new key to confirm, still untrusted.
   const other = loadBackground({ stored: { ...stored, trustedApiKeys: { [server.endpoint]: 'B'.repeat(43) } } });
-  assert.match((await other.send({ action: 'secureText', text: 'x' })).error, /signature invalid|Ed25519/);
+  assert.match((await other.send({ action: 'secureText', text: 'x' })).error, /signing key changed/);
+  const probe = await other.send({ action: 'testEndpoint', endpoint: server.endpoint });
+  assert.equal(probe.success, true, probe.error);
+  assert.deepEqual([probe.keyChanged, probe.isTrusted, probe.pubkey], [true, false, server.pubkey]);
+  assert.equal(other.store.trustedApiKeys[server.endpoint], 'B'.repeat(43));
 });
 
 live('CWE-311 / CWE-319: the text and the note key never leave the browser; each note gets a fresh key', async t => {

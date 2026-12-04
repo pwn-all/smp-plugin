@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Secure Messages Plugin",
   "short_name": "SMP",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Detects passwords, tokens and secrets in messaging apps and secures them with end-to-end encrypted SecNote links.",
   "icons": {
     "16": "icons/icon16.png",
@@ -51,7 +51,7 @@
         "https://www.linkedin.com/*",
         "https://mail.proton.me/*"
       ],
-      "js": ["dist/secretDetector.js", "bridge.js"],
+      "js": ["vendor/argon2.js", "pow.js", "dist/secretDetector.js", "bridge.js"],
       "css": ["content.css"],
       "run_at": "document_start",
       "all_frames": true,
@@ -67,7 +67,7 @@
     },
     {
       "matches": ["https://*/owa/*", "https://*/*/owa/*"],
-      "js": ["dist/secretDetector.js", "bridge.js"],
+      "js": ["vendor/argon2.js", "pow.js", "dist/secretDetector.js", "bridge.js"],
       "css": ["content.css"],
       "run_at": "document_start",
       "all_frames": true

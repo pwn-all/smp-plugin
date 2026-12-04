@@ -364,7 +364,7 @@ $('testBtn').addEventListener('click', async () => {
     result.textContent = '';
     if (resp?.success) {
       const lead = document.createElement('span');
-      lead.textContent = resp.isTrusted ? '✓ Connected — key verified' : '✓ Reachable — trust pending';
+      lead.textContent = resp.isTrusted ? '✓ Connected — key verified' : resp.keyChanged ? '⚠ Server key changed' : '✓ Reachable — trust pending';
       result.appendChild(lead);
       if (resp.pubkey) {
         const fp = document.createElement('span');
@@ -381,7 +381,9 @@ $('testBtn').addEventListener('click', async () => {
       if (!resp.isTrusted || resp.pinMatch === 'mismatch') {
         showTofuPanel(resp.endpoint, resp.pubkey, resp.pinMatch === 'mismatch'
           ? '⚠ The key in the URL does not match the server\'s public key. Do not trust it unless your server admin confirms the change.'
-          : null);
+          : resp.keyChanged
+            ? '⚠ The server\'s signing key changed since you trusted it. Do not trust the new key unless your server admin confirms the change.'
+            : null);
       }
     } else {
       result.textContent = `✗ ${resp?.error || 'Connection failed'}`;

@@ -65,7 +65,7 @@ salt = SHA-256("secnote-pow-argon2id-v1" ‖ challenge ‖ SHA-256(ttl_be64 ‖ 
 Argon2id(password = nonce, salt, m, t, p, 32-byte tag)[0..bits] === 0…0
 ```
 
-The server sets the parameters per request; the extension refuses any other scheme and anything outside the specification's client ranges (bits 1–12, rounds 1–16, memory up to 64 MiB, t 1–8, p 1–4). At the server defaults (4 MiB, 4 bits × 4 rounds) a note costs about 64 Argon2id evaluations, about one second in the service worker. Argon2id comes from `vendor/argon2.js`, a byte-identical copy of the SecNote frontend's implementation, checked against SecNote's interoperability vector in `tests/`.
+The server sets the parameters per request; the extension refuses any other scheme and anything outside the specification's client ranges (bits 1–12, rounds 1–16, memory up to 64 MiB, t 1–8, p 1–4). At the server defaults (4 MiB, 4 bits × 4 rounds) a note costs about 64 Argon2id evaluations, about one second. The service worker sends the salt and parameters to the content script of the tab the note is made from, which solves it (Chrome runs extension service workers at background priority, several times slower), and solves it itself if the tab does not answer; the server checks the answer either way. Argon2id comes from `vendor/argon2.js`, a byte-identical copy of the SecNote frontend's implementation, checked against SecNote's interoperability vector in `tests/`.
 
 ### Trust On First Use (TOFU)
 

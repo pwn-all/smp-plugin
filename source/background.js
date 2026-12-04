@@ -2,6 +2,7 @@
 
 // Argon2id for the SecNote proof-of-work; byte-identical copy of secure-notes website/argon2.js.
 importScripts('vendor/argon2.js');
+importScripts('pow.js');
 
 const te = new TextEncoder();
 const td = new TextDecoder();
@@ -423,7 +424,8 @@ function validateInit(body) {
 
 // secure-notes docs/pow-spec.md §4: `rounds` distinct 8-byte nonces whose
 // Argon2id(nonce, SHA-256(domain ‖ challenge ‖ SHA-256(ttl_be64 ‖ blob))) tags start with `bits` zero bits.
-async function solvePoW(init, ttl, blobB64) {
+// `frame` ({ tabId, frameId }) is the guard that asked for the note.
+async function solvePoW(init, ttl, blobB64, frame = null) {
   const challengeBytes = fromB64u(init.challenge, 24, 'PoW challenge');
   const ttlBuf = new Uint8Array(8);
   const ttlDv = new DataView(ttlBuf.buffer);
@@ -431,36 +433,16 @@ async function solvePoW(init, ttl, blobB64) {
   ttlDv.setUint32(4, ttl >>> 0, false);
   const payloadHash = await sha256(ttlBuf, te.encode(blobB64));
   const salt = await sha256(te.encode(POW_SALT_DOMAIN), challengeBytes, payloadHash);
-  const opts = { m: init.m, t: init.t, p: init.p, tagLength: 32, maxMemoryKib: init.m };
 
-  const solutions = [];
-  let counter = 0;
-  try {
-    while (solutions.length < init.rounds) {
-      const nonce = new Uint8Array(POW_NONCE_BYTES);
-      const nv = new DataView(nonce.buffer);
-      nv.setUint32(0, counter >>> 0, true);
-      nv.setUint32(4, Math.floor(counter / 0x100000000) >>> 0, true);
-      counter++;
-      if (hasLeadingZeroBits(SecNoteArgon2.argon2id(nonce, salt, opts), init.bits)) solutions.push(nonce);
-      // One evaluation takes ~15 ms at 4 MiB: yield so the worker stays responsive.
-      if (counter % 4 === 0) {
-        if (Date.now() >= init.expiresAt * 1000) throw new Error('PoW challenge expired');
-        await new Promise(r => setTimeout(r, 0));
-      }
-    }
-  } finally {
-    SecNoteArgon2.releaseMemory();
+  // Chrome runs an extension's service worker at background priority (Efficiency mode on Windows,
+  // crbug.com/367755343), several times slower than a page, so the tab the user is in solves it.
+  // Its answer is checked by the server; if the tab cannot answer, the worker solves it here.
+  if (frame) {
+    const found = await chrome.tabs.sendMessage(frame.tabId, { action: 'solvePow', salt: [...salt], init },
+      { frameId: frame.frameId }).catch(() => null);
+    if (Array.isArray(found) && found.length === init.rounds * POW_NONCE_BYTES) return toB64u(Uint8Array.from(found));
   }
-  return toB64u(concat(...solutions));
-}
-
-function hasLeadingZeroBits(bytes, bits) {
-  const full = bits >> 3;
-  const rem = bits & 7;
-  for (let i = 0; i < full; i++) if (bytes[i] !== 0) return false;
-  if (rem === 0) return true;
-  return (bytes[full] & (0xff << (8 - rem))) === 0;
+  return toB64u(await solvePowNonces(salt, init));
 }
 
 async function encryptNote(plaintext) {
@@ -650,7 +632,7 @@ async function registerCustomContentScripts(customRules) {
     {
       id: CUSTOM_BRIDGE_SCRIPT_ID,
       ...base,
-      js: ['dist/secretDetector.js', 'bridge.js'],
+      js: ['vendor/argon2.js', 'pow.js', 'dist/secretDetector.js', 'bridge.js'],
       css: ['content.css'],
     },
   ];
@@ -727,44 +709,43 @@ async function resolveApiPubkey(apiEndpoint) {
     throw new Error('server public key is not trusted. Test the endpoint in settings and trust its key first');
   }
 
-  const { response, body } = await fetchJson(
-    apiUrl(apiEndpoint, '/info'),
-    { headers: { Accept: 'application/json' } },
-    {
-      verificationPubkeyB64: trustedPubkey,
-      timeoutMs: 4000,
-    },
-  );
-
-  if (!response.ok || !body?.ok) throw responseError(response, body, 'failed to read server info');
-  const pubkey = normalizePubkeyB64(body.pubkey);
-  if (!pubkey) throw new Error('server did not publish a valid signing key');
-  if (pubkey !== trustedPubkey) throw new Error('server signing key changed');
+  const { keyChanged } = await probeEndpoint(apiEndpoint);
+  if (keyChanged) {
+    throw new Error('the server signing key changed. Open SMP settings, press Test connection and trust the new key only if your server admin confirms the change');
+  }
   return trustedPubkey;
 }
 
 async function probeEndpoint(apiEndpoint) {
   const trustedPubkey = await getTrustedPubkey(apiEndpoint);
-  const { response, body } = await fetchJson(
+  const readInfo = options => fetchJson(
     apiUrl(apiEndpoint, '/info'),
     { headers: { Accept: 'application/json' } },
-    {
-      verificationPubkeyB64: trustedPubkey,
-      allowUnsigned: !trustedPubkey,
-      timeoutMs: 4000,
-    },
+    { timeoutMs: 4000, ...options },
   );
+  let info;
+  try {
+    info = await readInfo({ verificationPubkeyB64: trustedPubkey, allowUnsigned: !trustedPubkey });
+  } catch (err) {
+    // A server with a new key signs with it, so the old key's check fails before the keys can be
+    // compared. The key it publishes now is read unsigned only to report the change, never trusted.
+    if (!trustedPubkey || err.message !== 'response signature invalid') throw err;
+    const pubkey = normalizePubkeyB64((await readInfo({ allowUnsigned: true }).catch(() => null))?.body?.pubkey);
+    if (!pubkey || pubkey === trustedPubkey) throw err;
+    return { pubkey, isTrusted: false, keyChanged: true };
+  }
+  const { response, body } = info;
   if (!response.ok || !body?.ok) throw responseError(response, body, 'failed to read server info');
   const pubkey = normalizePubkeyB64(body.pubkey);
   if (!pubkey) throw new Error('server did not publish a valid signing key');
-  if (trustedPubkey && pubkey !== trustedPubkey) throw new Error('server signing key changed');
-  return { pubkey, isTrusted: !!trustedPubkey };
+  if (trustedPubkey && pubkey !== trustedPubkey) return { pubkey, isTrusted: false, keyChanged: true };
+  return { pubkey, isTrusted: !!trustedPubkey, keyChanged: false };
 }
 
 async function testEndpoint(rawEndpoint, pinnedKey = null) {
   const apiEndpoint = normalizeApiEndpoint(rawEndpoint);
   if (pinnedKey && !normalizePubkeyB64(pinnedKey)) throw new Error('invalid pinned public key');
-  const { pubkey, isTrusted } = await probeEndpoint(apiEndpoint);
+  const { pubkey, isTrusted, keyChanged } = await probeEndpoint(apiEndpoint);
 
   const pinned = normalizePubkeyB64(pinnedKey);
   const pinMatch = pinned ? (pinned === pubkey ? 'match' : 'mismatch') : null;
@@ -780,6 +761,7 @@ async function testEndpoint(rawEndpoint, pinnedKey = null) {
     endpoint: apiEndpoint,
     pubkey,
     isTrusted,
+    keyChanged,
     pinMatch,
     bits: init.bits,
     rounds: init.rounds,
@@ -797,7 +779,7 @@ function buildShareUrl(apiEndpoint, nid, keyB64, pubkeyB64, pinPubkey = true) {
   return base.toString();
 }
 
-async function createSecureNote(text, rawApiEndpoint, ttl, pinPubkey = true) {
+async function createSecureNote(text, rawApiEndpoint, ttl, pinPubkey = true, frame = null) {
   if (typeof text !== 'string' || !text.trim()) throw new Error('No text to secure');
   const plaintext = te.encode(text);
   if (plaintext.byteLength > HARD_MAX_PLAINTEXT_BYTES) {
@@ -828,7 +810,7 @@ async function createSecureNote(text, rawApiEndpoint, ttl, pinPubkey = true) {
   const maxBlob = Number.isInteger(init.limits?.max_blob_bytes) ? init.limits.max_blob_bytes : null;
   if (maxBlob && blobBytes > maxBlob) throw new Error(`Encrypted secret exceeds server limit of ${maxBlob.toLocaleString()} bytes`);
 
-  const nonce = await solvePoW(init, effectiveTtl, blobB64);
+  const nonce = await solvePoW(init, effectiveTtl, blobB64, frame);
   const { response: createRes, body: result } = await fetchJson(
     apiUrl(apiEndpoint, '/api/v1/notes'),
     {
@@ -878,7 +860,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ success: false, error: 'API endpoint not configured. Open Secure Messages Plugin settings.' });
           return;
         }
-        const url = await createSecureNote(msg.text, apiEndpoint, msg.ttl ?? ttl, pinPubkey);
+        const frame = Number.isInteger(sender.tab?.id) ? { tabId: sender.tab.id, frameId: sender.frameId ?? 0 } : null;
+        const url = await createSecureNote(msg.text, apiEndpoint, msg.ttl ?? ttl, pinPubkey, frame);
         sendResponse({ success: true, url });
       } catch (err) {
         sendResponse({ success: false, error: err.message || 'Unknown error' });
@@ -1017,7 +1000,7 @@ async function injectGuardNow(tabId, frameId = null) {
   const target = { tabId, frameIds };
   await chrome.scripting.executeScript({ target, files: ['interceptor.js'], world: 'MAIN' }).catch(() => {});
   await chrome.scripting.insertCSS({ target, files: ['content.css'] }).catch(() => {});
-  await chrome.scripting.executeScript({ target, files: ['dist/secretDetector.js', 'bridge.js'] }).catch(() => {});
+  await chrome.scripting.executeScript({ target, files: ['vendor/argon2.js', 'pow.js', 'dist/secretDetector.js', 'bridge.js'] }).catch(() => {});
 }
 
 function showPageToast(tabId, text) {
