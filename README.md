@@ -27,16 +27,16 @@ Generated SecNote URLs are bearer secrets until first successful view or expiry.
 |---|---|
 | **40 detection patterns** | API keys (OpenAI, Anthropic, AWS, GitHub, Stripe, GCP, Azure, and more), JWTs, bearer tokens, private keys, TOTP URIs, connection strings, and high-entropy generic tokens |
 | **Shannon entropy analysis** | Optional statistical detection for secrets that don't match a named pattern; configurable sensitivity |
-| **Confirmation modal** | Intercepts the send action and shows a Shadow DOM dialog listing every detected secret before the original plaintext is transmitted; on Send every field of a mail composer (To, Subject, body) is checked, not only the focused one; the whole press on a Send button is held back, so apps that send on mousedown or mouseup (Gmail, Telegram Web A's attachment dialog) are covered too |
+| **Confirmation modal** | Intercepts the send action and shows a Shadow DOM dialog listing every detected secret before the original plaintext is transmitted; on Send every field of a mail composer or form (To, Subject, body) is checked and listed, and all of them are replaced before the message goes out; what you leave unticked is sent as typed. The whole press on a Send button is held back, so apps that send on mousedown or mouseup (Gmail, Telegram Web A's attachment dialog) are covered too, and so is Enter or Space on a focused Send button. Text that cannot be checked is held as well, never sent silently |
 | **Leaves credential fields alone** | Password (also after "show password"), e-mail, phone, one-time-code and API key / token / secret inputs, and search boxes, are never scanned, so sign-in, settings and search work as usual; a composer with autocomplete (`role=combobox`, as in HuggingChat) is still a composer |
 | **AES-256-GCM encryption** | The key lives in the recipient URL fragment — never sent to the SecNote server during note retrieval |
 | **One-time view** | The original unmodified SecNote server software deletes the note on first successful retrieval; configurable TTL (12 h or 24 h) |
 | **Ed25519 response verification** | Every response must carry an `x-secnote-sig-v2` signature bound to the request (method, path, fresh request id, body hash); TOFU trust model; optional pubkey pinning in every link |
-| **Proof-of-Work** | Memory-hard Argon2id proof-of-work (`argon2id-leading-zero-bits`, ≈1 s on a desktop at the server defaults) solved in the tab the note is made from (the service worker only if the tab cannot answer) before note creation |
+| **Proof-of-Work** | Memory-hard Argon2id proof-of-work (`argon2id-leading-zero-bits`, ≈1 s on a desktop at the server defaults) solved in the tab the note is made from (the service worker only if the tab cannot be reached) before note creation; it stops when you press Cancel, and after 60 seconds at the latest |
 | **Custom sites** | Right-click a message field on any HTTPS site (or localhost) → **Protect messages on this site (SMP)**: the site is guarded at once, no reload |
 | **Encrypt selected text** | Select any text in a message field, right-click → **Encrypt selected text (SMP)**: it becomes a `{SC:0001}` placeholder and a SecNote link in place, also text the detector does not flag and on sites SMP does not guard (the click's `activeTab` grant); every copy of that text in the field is replaced |
 | **Ready to use** | The project's SecNote server `https://notes.pwn-all.com` is the default, its signing key pinned in the extension: no setup needed. Any other SecNote server can be set in Settings |
-| **Auto-replace mode** | Skip the confirmation dialog and replace silently on every send |
+| **Auto-replace mode** | Skip the confirmation dialog and replace silently on every send of yours; a send made up by a page's script, and a failure, still open the dialog |
 
 ---
 
@@ -44,7 +44,7 @@ Generated SecNote URLs are bearer secrets until first successful view or expiry.
 
 | Platform | URL |
 |---|---|
-| Slack | `https://app.slack.com/*` |
+| Slack | `https://app.slack.com/*` (here and in the next four, Ctrl/Cmd+Enter counts as Send like Enter: some of them can be set to send with it) |
 | Discord | `https://discord.com/*` |
 | Telegram Web | `https://web.telegram.org/*` |
 | Microsoft Teams (web) | `https://teams.live.com/*` |
@@ -72,7 +72,7 @@ bridge.js  (isolated world)
   (interceptor.js in the MAIN world also blocks a marked composer
    and fires secnote-guard-send-blocked)
   shows confirmation modal
-  user clicks "Secure & Send"
+  user clicks "Secure & Send" (or Cancel, at any time until the text is replaced)
         │
         ▼  chrome.runtime.sendMessage
 background.js  (service worker)
@@ -82,14 +82,16 @@ background.js  (service worker)
         │
         ▼
 bridge.js
-  posts pending replacements to interceptor.js (network fallback armed)
-  replaces secrets with {SC:0001}, {SC:0002}, … in the editor's model
+  arms the network fallback in interceptor.js
+  replaces secrets with {SC:0001}, {SC:0002}, … in every field, in the editor's model
   appends SecNote URL to message
+  checks all fields again: something new or changed is not sent, the user is asked
+  repeats the user's send
         │
         ▼
-interceptor.js
-  intercepts the real fetch / XHR / WebSocket send
-  patches request body: plaintext → {SC:…} placeholder
+interceptor.js  (fallback, for 30 s)
+  looks into fetch / XHR / WebSocket / worker messages of the page
+  replaces a secret still in them: plaintext → {SC:…} placeholder
         │
         ▼
 App's servers receive no original plaintext secret strings
@@ -117,7 +119,7 @@ but they do receive the SecNote bearer URL until it is viewed or expires
 │  ─ editor patching    │   │  ─ trust management   │
 │  ─ cross-frame comms  │   └───────────────────────┘
 └─────────┬─────────────┘
-          │ window.postMessage
+          │ window.postMessage, DOM events
 ┌─────────┴─────────────────────────┐
 │  interceptor.js  (MAIN world)     │
 │  ─ fetch / XHR / WS / sendBeacon  │
@@ -125,6 +127,10 @@ but they do receive the SecNote bearer URL until it is viewed or expires
 │  ─ WhatsApp Lexical editor API    │
 └───────────────────────────────────┘
 ```
+
+### The network fallback and its limits
+
+Some editors keep their own copy of the text and send that instead of what is on screen. For 30 seconds after a replacement `interceptor.js` therefore looks for the replaced values in what the page sends, also JSON- and URL-encoded, and puts the placeholder there. Only strings that hold the value change; a field that is nothing but the same digits (an id, an amount) stays. The link with its key is added only to requests to the site the user is on, never to another one such as an analytics service. It is a second line behind the replacement in the editor: binary bodies (`Blob`, `ArrayBuffer`), the page's own workers and form posts by navigation are not looked into, and a page can switch it off for itself.
 
 ### Component summary
 
@@ -136,7 +142,7 @@ but they do receive the SecNote bearer URL until it is viewed or expires
 | `dist/secretDetector.js` | Isolated | Secret-detection engine (40 patterns + entropy), plain JavaScript maintained in this file: there is no other source and no build. Chromium injects a content-script file once per frame, so it runs only next to `bridge.js`; `bridge.js` marks a composer that holds a secret with `data-secnote-sensitive="1"` for `interceptor.js` |
 | `vendor/argon2.js` | Service worker, isolated | Argon2id in plain JavaScript, byte-identical copy of secure-notes `website/argon2.js` |
 | `pow.js` | Service worker, isolated | The proof-of-work search. The service worker asks the guard's tab to run it: Chrome runs extension service workers at background priority (Efficiency mode on Windows), several times slower |
-| `popup.html/js` | Extension popup | Status display, quick-open settings, manual scan |
+| `popup.html/js` | Extension popup | Says whether the current page is protected (a trusted server is set and the guard runs there), quick-open settings, manual scan |
 | `options.html/js` | Extension options page | Server and its key, link lifetime, behavior, patterns, sites on/off |
 
 ---
@@ -186,11 +192,13 @@ SMP works out of the box with the project's server `https://notes.pwn-all.com`; 
 | `scripting` | Dynamically inject content scripts into custom user-defined sites |
 | `contextMenus` | The **Encrypt selected text (SMP)** and **Protect messages on this site (SMP)** items on editable fields |
 | `activeTab` | Replace the selection, or start guarding the tab where an item was chosen, without a reload, and show a short message there |
-| `https://*/*` *(optional)* | Required only when a custom site is added |
-| `http://localhost/*` *(optional)* | Testing against a local SecNote server |
-| `http://127.0.0.1/*` *(optional)* | Testing against a local SecNote server |
+| `https://*/*` *(optional)* | Asked for one site at a time, when a custom site is added |
+| `http://localhost/*` *(optional)* | The same for a custom site on your own machine |
+| `http://127.0.0.1/*` *(optional)* | The same for a custom site on your own machine |
 
-The extension never reads cookies, browsing history, or any content beyond the text fields it protects.
+The SecNote server needs no permission: secure-notes answers any origin (CORS). A reverse proxy in front of your own server must leave those headers in place.
+
+The extension never reads cookies or browsing history. On the sites it guards it reads the message fields, and for 30 seconds after a replacement what the page sends, to look for the replaced values; all of that stays in the browser.
 
 ---
 
@@ -235,7 +243,7 @@ The extension never reads cookies, browsing history, or any content beyond the t
 | Sensitivity | medium | Entropy threshold — low: 4.0 bit, medium: 3.5 bit, high: 3.0 bit |
 | Enabled patterns | all | Toggle individual detection rules |
 | Sites | all built-in on | Click a site in Settings to switch it off or on, in open tabs too. |
-| Custom sites | none | Added by right-clicking a message field: the rule covers every message field of that host (`*://host/**`), no selector, so a site redesign cannot silently turn it off. Rules saved by older versions keep their selector. On a custom site Enter and Ctrl/Cmd+Enter count as Send and Shift+Enter as a new line, in a `<textarea>` too; while the message holds a secret, a newline-only Enter opens the dialog as well. In a mail composer (a Subject field next to the body, also across the editor's iframe) Enter is a new line and only Ctrl/Cmd+Enter or Send sends. Buttons labelled Send, Submit, Post, Reply, Publish or Comment count as Send, also `<a>` links styled as buttons (webmail toolbars). Composers inside a web component's shadow root (chat widgets) are covered. Secrets are replaced in the editor's own model (what the site sends), not only on screen; a formatted mail body keeps its formatting, signature and quote; tested with Slate, Lexical, Quill (also Gemini's), ProseMirror, CKEditor 4 and 5, Draft.js, Trix, TinyMCE, RoosterJS 9 (also Proton Mail's, in a sandboxed iframe), Squire (SnappyMail), TinyMCE (Roundcube), Jodit, Element's Matrix Rich Text Editor, Nextcloud Talk's composer, chat widgets (Deep Chat, Bot Framework Web Chat) and plain `<textarea>` chats and forms (`npm run test:live`) |
+| Custom sites | none | Up to 50, added by right-clicking a message field: the rule covers every message field of that host (`*://host/**`), no selector, so a site redesign cannot silently turn it off. Rules saved by older versions keep their selector. On a custom site Enter and Ctrl/Cmd+Enter count as Send and Shift+Enter as a new line, in a `<textarea>` too; while the message holds a secret, a newline-only Enter opens the dialog as well. In a mail composer (a Subject field next to the body, also across the editor's iframe) Enter is a new line and only Ctrl/Cmd+Enter or Send sends. Buttons labelled Send (in some 40 languages), Submit, Post, Reply, Publish or Comment (in English) count as Send, also `<a>` links styled as buttons (webmail toolbars), and so does submitting a form, whatever its button says. Another button with a different label, or only an icon, is not recognised; Enter and Ctrl/Cmd+Enter are guarded there all the same. Composers inside a web component's shadow root (chat widgets) are covered. Secrets are replaced in the editor's own model (what the site sends), not only on screen; a formatted mail body keeps its formatting, signature and quote; tested with Slate, Lexical, Quill (also Gemini's), ProseMirror, CKEditor 4 and 5, Draft.js, Trix, TinyMCE, RoosterJS 9 (also Proton Mail's, in a sandboxed iframe), Squire (SnappyMail), TinyMCE (Roundcube), Jodit, Element's Matrix Rich Text Editor, Nextcloud Talk's composer, chat widgets (Deep Chat, Bot Framework Web Chat) and plain `<textarea>` chats and forms (`npm run test:live`) |
 
 ---
 
@@ -250,18 +258,18 @@ Chrome 137+ (Manifest V3 with service worker and WebCrypto Ed25519). Not tested 
 The extension has no build step; `source/` is loaded as is. The tests need Node.js 22, a build of [secure-notes](https://github.com/pwn-all/secure-notes) (default `../secure-notes/target/release/secure_notes`, or `SECNOTE_BIN`) and, for the browser suite, Playwright's Chromium:
 
 ```sh
-npm install
+npm ci
 npx playwright install chromium
-npm test           # detector corpus, protocol rules, Argon2id vector, live SecNote round trips, security checks (tests/security.test.cjs)
+npm test           # detector corpus, protocol rules, network fallback, Argon2id vector, live SecNote round trips, security checks (tests/security.test.cjs)
 npm run test:e2e   # the extension in Chromium against a live SecNote server
 npm run test:live  # opt-in, needs the network: public editor demos, logged-out AI chats, chat widgets, a webmail demo, test forms
 docker compose -f tests/live/mail.compose.yml up -d  # optional: Roundcube + GreenMail on 127.0.0.1
 ROUNDCUBE_URL=http://127.0.0.1:18000 npm run test:live  # adds Roundcube compose with real SMTP delivery
 ```
 
-`npm run test:e2e` serves mock chat apps under the real hostnames (Slack, Discord with its message edit box and server search, Telegram Web K and A with their photo caption dialogs, Teams, WhatsApp Web, Google Chat (also in a Gmail frame), LinkedIn messaging with "Press Enter to Send" and with the default "Click Send" (where an Enter after a secret secures the text in place and only Send sends), Proton Mail's RoosterJS composer in a sandboxed `about:blank` iframe, Gmail's compose window whose buttons act on mouseup, Outlook `/owa/` with To and Subject), account and sign-in forms (Discord password change, Telegram 2FA password with "show password") and a settings form with e-mail, phone, password, API key, webhook secret and one-time-code fields, and as custom sites (Mattermost-style textarea, ProseMirror prompt, Lexical, a forum `<form>`, an iframe composer, a keystroke-model editor, a webmail compose in a modal `<dialog>` whose Send is an `<a>` link, VK Messenger's `<span>` composer next to its search box and a Send button that records voice while empty, a chat web component with its composer in a shadow root, an AI chat `<textarea role=combobox>`, a Quill prompt whose app handles paste itself). The same services check **Encrypt selected text**: a phrase the detector does not flag is selected with the keyboard in the middle of a line and encrypted from the menu handler, and the editor's model, what is sent and the note are checked; also on a site SMP does not guard. Mail composers are typed with a plain Enter between lines, as people type them, and must not open the dialog until Send. A separate case checks that bold text keeps its formatting. Each one is built on the editor engine the real app uses (Quill, Slate, CKEditor 5, Lexical, RoosterJS, ProseMirror, React). The test captures what actually leaves the page (fetch, XHR, WebSocket, worker, form post) and checks that no raw secret is in it, that the app's own editor model holds none either (not only the network fallback hiding it), that the text is not duplicated, and that the SecNote link in it opens to the original secrets. `ONLY=<name>[,<name>]` runs a subset, `HEADED=1` shows the browser.
+`npm run test:e2e` serves mock chat apps under the real hostnames (Slack, Discord with its message edit box and server search, Telegram Web K and A with their photo caption dialogs, Teams, WhatsApp Web, Google Chat (also in a Gmail frame), LinkedIn messaging with "Press Enter to Send" and with the default "Click Send" (where an Enter after a secret secures the text in place and only Send sends), Proton Mail's RoosterJS composer in a sandboxed `about:blank` iframe, Gmail's compose window whose buttons act on mouseup, Outlook `/owa/` with To and Subject), account and sign-in forms (Discord password change, Telegram 2FA password with "show password") and a settings form with e-mail, phone, password, API key, webhook secret and one-time-code fields, and as custom sites (Mattermost-style textarea, ProseMirror prompt, Lexical, a forum `<form>`, an iframe composer, a keystroke-model editor, a webmail compose in a modal `<dialog>` whose Send is an `<a>` link, VK Messenger's `<span>` composer next to its search box and a Send button that records voice while empty, a chat web component with its composer in a shadow root, an AI chat `<textarea role=combobox>`, a Quill prompt whose app handles paste itself). The same services check **Encrypt selected text**: a phrase the detector does not flag is selected with the keyboard in the middle of a line and encrypted from the menu handler, and the editor's model, what is sent and the note are checked; also on a site SMP does not guard. Mail composers are typed with a plain Enter between lines, as people type them, and must not open the dialog until Send. A separate case checks that bold text keeps its formatting. Further cases put different secrets in Subject and body, type a private key over several lines, split a password by formatting, repeat a value, edit the text while the link is made, close the dialog meanwhile, and break the connection to the server at each step; the installed copy has no permission for the SecNote server, as after a fresh installation. Each one is built on the editor engine the real app uses (Quill, Slate, CKEditor 5, Lexical, RoosterJS, ProseMirror, React). The test captures what actually leaves the page (fetch, XHR, WebSocket, worker, form post) and checks that no raw secret is in it, that the app's own editor model holds none either (not only the network fallback hiding it), that the text is not duplicated, and that the SecNote link in it opens to the original secrets. `ONLY=<name>[,<name>]` runs a subset, `HEADED=1` shows the browser.
 
-`npm run test:live` loads the extension the same way on public pages, each added as a custom site: editor demos (each with a Send button that reads the editor's model), Gemini, Duck.ai, HuggingChat and assistant-ui logged out, Deep Chat, Bot Framework Web Chat, Nextcloud Talk's composer, Element's Matrix Rich Text Editor demo, the SnappyMail webmail demo, and test forms. With `ROUNDCUBE_URL` set it also composes in Roundcube (plain text and HTML/TinyMCE), sends through the local GreenMail SMTP server of `tests/live/mail.compose.yml`, and reads each MIME part of the delivered mail back from GreenMail's API. Requests and WebSocket messages that could carry typed text are answered in the browser and never reach the sites. Public pages change; a `harness:` failure means the page needs a look.
+`npm run test:live` loads the extension the same way on public pages, each added as a custom site: editor demos (each with a Send button that reads the editor's model), Gemini, Duck.ai, HuggingChat and assistant-ui logged out, Deep Chat, Bot Framework Web Chat, Nextcloud Talk's composer, Element's Matrix Rich Text Editor demo, the SnappyMail webmail demo, and test forms. With `ROUNDCUBE_URL` set it also composes in Roundcube (plain text and HTML/TinyMCE), sends through the local GreenMail SMTP server of `tests/live/mail.compose.yml`, and reads each MIME part of the delivered mail back from GreenMail's API. Requests other than GET, GETs whose address holds the typed text, and WebSocket messages are answered in the browser, and the sites' service workers are blocked. This is a filter, not a guarantee (a site could encode typed text into the address of a GET, and the webmail demo's own sign-in passes), so the texts typed are made up; never put a real secret there. Public pages change; a `harness:` failure means the page needs a look.
 
 ---
 

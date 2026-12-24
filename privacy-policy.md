@@ -1,7 +1,7 @@
 # Privacy Policy — Secure Messages Plugin
 
 **Extension ID:** jemiilpiknbpngahejaoiangkjenajjb  
-**Last updated:** 2026-12-04
+**Last updated:** 2026-12-24
 
 ---
 
@@ -20,18 +20,19 @@ The developer of this extension **does not collect any user data and does not re
 When a user types in a supported messaging application (Slack, Discord, Telegram Web, Microsoft Teams, WhatsApp Web, Gmail, Google Chat, LinkedIn messaging, Proton Mail, Outlook Web App, or custom sites configured by the user), the extension scans the message text for secrets using local pattern matching.
 
 - All scanning is performed **entirely inside the user's browser**.
-- Message content is **never sent to any server controlled by the developer**.
-- Message content is **never logged, stored, or transmitted** beyond what is described in section 2.2.
+- For 30 seconds after a secret was replaced, the extension also looks into what the page itself sends (requests, messages to the page's workers) for that same secret and replaces it there. This too happens inside the browser only.
+- Message content is **never logged, stored, or transmitted**, except for the encrypted secret described in section 2.2.
 
-### 2.2 Encrypted secret — sent to the user's own SecNote server
+### 2.2 Encrypted secret — sent to the SecNote server in the settings
 
 When the user chooses to protect a detected secret, or selects text and chooses **Encrypt selected text (SMP)**, the extension:
 
 1. **Encrypts the secret locally** using AES-256-GCM with a randomly generated key.
 2. Sends only the **encrypted ciphertext** (blob) to the SecNote server set in the extension settings: by default `https://notes.pwn-all.com`, operated by the developer, or any server the user sets instead.
-3. The **decryption key is never sent to the server** — it is embedded only in the URL fragment (`#key`), which browsers never include in HTTP requests.
+3. With it go a hash of the key (which lets the server check that a reader has the link, and from which the key cannot be recovered), the chosen lifetime, the solution of the server's proof-of-work task and a random request number.
+4. The **decryption key is never sent to the server** — it is embedded only in the URL fragment (`#key`), which browsers never include in HTTP requests.
 
-Whichever server is used, it stores only ciphertext and never receives the decryption key, so neither the developer nor the server operator can read the protected text. The SecNote server software deletes a note on its first successful view, or when its lifetime (12 h or 24 h) ends. Like any web server, the server sees the network address of the browser that connects to it. A server the user sets instead of the default one is under the control of its own operator; users should review that operator's privacy policy.
+Whichever server is used, it stores only ciphertext and never receives the decryption key with a request, so neither the developer nor the server operator can read the stored text. The web page that opens a link and decrypts the note in the recipient's browser is served by the same server; it reads the key from the link there, so the recipient relies on that page being the published one. The SecNote server software deletes a note on its first successful view, or when its lifetime (12 h or 24 h) ends. Like any web server, the server sees the network address of the browser that connects to it. A server the user sets instead of the default one is under the control of its own operator; users should review that operator's privacy policy.
 
 The extension uses `credentials: 'omit'` and `referrerPolicy: 'no-referrer'` for all network requests, so no cookies or referrer headers are sent.
 
@@ -46,6 +47,11 @@ The following configuration data is stored in `chrome.storage.sync`:
 | Enabled detection patterns | Which secret types to scan for |
 | Custom site rules | User-defined messaging sites and input selectors |
 | Trusted server public keys | Ed25519 keys used to verify server responses |
+| Server key in links | Whether links carry the server's public key |
+| Replace without asking | Whether the confirmation dialog is skipped |
+| Random-looking secrets | Whether they are looked for, and how sensitively |
+| Built-in sites switched off | Which of the built-in sites are not protected |
+| Version of the pattern list | Whether the saved pattern list already knows the newest patterns |
 
 This data is synced across the user's Chrome installations via their own Google account (standard Chrome sync). It is **not accessible to the developer** of this extension.
 
@@ -55,7 +61,7 @@ This data is synced across the user's Chrome installations via their own Google 
 
 - No personal identifiers (name, email, IP address, user ID).
 - No browsing history or page URLs.
-- No message content beyond the in-memory scan described above.
+- No message content beyond the in-memory checks and the encrypted secret described above.
 - No analytics or usage statistics.
 - No crash reports or error telemetry.
 - No cookies or tracking pixels.
@@ -76,9 +82,9 @@ The extension communicates **only** with the SecNote server set in its settings 
 | `scripting` | Inject content scripts into user-configured custom sites |
 | `contextMenus` | Show **Encrypt selected text (SMP)** and **Protect messages on this site (SMP)** when the user right-clicks a text field |
 | `activeTab` | After such a click only: replace the selected text with a SecNote link, or start protecting the current tab without a reload, and show a short message in it |
-| `optional_host_permissions` (all https, localhost) | Allow the user to add custom messaging sites at runtime |
+| `optional_host_permissions` (all https, localhost) | Allow the user to add custom messaging sites at runtime; asked for one site at a time. The SecNote server needs none |
 
-Built-in content scripts run only on the explicitly listed messaging platforms (Slack, Discord, Telegram Web, Teams, WhatsApp Web, Gmail, Google Chat, LinkedIn messaging, Proton Mail, Outlook Web App).
+Built-in content scripts run only on the explicitly listed messaging platforms (Slack, Discord, Telegram Web, Teams, WhatsApp Web, Gmail, Google Chat, LinkedIn messaging, Proton Mail, Outlook Web App). Outlook Web App runs on each organisation's own address, so it is recognised by its path: the scripts run on every HTTPS address with `/owa/` at the start of its path or one level below.
 
 ---
 

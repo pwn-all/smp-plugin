@@ -4,8 +4,9 @@
 // Editor demos get a Send button that reads the editor's own model (ProseMirror view, Lexical,
 // CKEditor, Trix, TinyMCE, RoosterJS, Quill, Vue/React props), so a replacement that only changed
 // the DOM fails; chat apps are read the moment Enter reaches them, and must not show a raw secret
-// afterwards. Requests and WebSocket messages that could carry typed text are answered locally and
-// recorded; nothing typed here reaches the sites.
+// afterwards. Requests other than GET, GETs whose address holds the typed text, and WebSocket messages
+// are answered locally and recorded (the SnappyMail demo's own sign-in and folder lists pass). A site
+// that encodes typed text into the address of a GET could still receive it: type made-up data only.
 //
 //   npm run test:live            ONLY=<word>[,<word>] to run a subset, VERBOSE=1 for what was sent,
 //                                SHOTS=<dir> for a screenshot of each page at the end
@@ -438,6 +439,7 @@ async function testLogin() {
   context = await chromium.launchPersistentContext('', {
     channel: 'chromium', headless: true,
     args: [`--disable-extensions-except=${ext}`, `--load-extension=${ext}`, '--ignore-certificate-errors'],
+    serviceWorkers: 'block', // the sites' own; what a worker of theirs sends would not pass the route below
   });
   let [sw] = context.serviceWorkers();
   if (!sw) sw = await context.waitForEvent('serviceworker');
