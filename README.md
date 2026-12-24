@@ -6,7 +6,7 @@
 
 **Automatically replaces raw secrets in chats with encrypted SecNote links.**
 
-[![Version](https://img.shields.io/badge/version-2.1.1-blue?style=flat-square)](source/manifest.json)
+[![Version](https://img.shields.io/badge/version-2.2.0-blue?style=flat-square)](source/manifest.json)
 [![Manifest V3](https://img.shields.io/badge/Manifest-V3-brightgreen?style=flat-square&logo=googlechrome)](https://developer.chrome.com/docs/extensions/mv3/)
 [![Chrome 137+](https://img.shields.io/badge/Chrome-137%2B-yellow?style=flat-square&logo=googlechrome)](https://www.google.com/chrome/)
 [![E2E Encrypted](https://img.shields.io/badge/E2E-AES--256--GCM-red?style=flat-square&logo=gnuprivacyguard)]()

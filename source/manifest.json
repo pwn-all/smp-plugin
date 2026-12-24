@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Secure Messages Plugin",
   "short_name": "SMP",
-  "version": "2.1.1",
+  "version": "2.2.0",
   "minimum_chrome_version": "137",
   "description": "Detects passwords, tokens and secrets in messaging apps and secures them with end-to-end encrypted SecNote links.",
   "icons": {
