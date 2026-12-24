@@ -283,7 +283,8 @@ function isSendKeyEvent(e) {
   // 'auto' — infer from element type (a key re-dispatched on an <iframe>: the editor focused in it)
   let el = eventTarget(e);
   if (el?.tagName === 'IFRAME') el = deepActiveElement();
-  if (el?.tagName !== 'TEXTAREA' && el?.tagName !== 'INPUT' && !el?.isContentEditable) return false;
+  // On a button or in no field at all: only a mail is sent from there (see mailFieldFor).
+  if (el?.tagName !== 'TEXTAREA' && el?.tagName !== 'INPUT' && !el?.isContentEditable) return e.ctrlKey || e.metaKey;
   // A mail: Enter starts a new line or leaves the Subject (a dialog there would end in pressing
   // Send on a half-written mail); Ctrl/Cmd+Enter and the Send button send.
   if (mailComposer(el)) return e.ctrlKey || e.metaKey;
@@ -321,6 +322,9 @@ function mailComposer(editor) {
   for (let el = editor; el; el = parentOf(el)) around.add(el);
   const belongs = field => {
     if (field.type === 'hidden' && !hiddenCounts) return false;
+    // A compose window over the page: its Subject says nothing about the fields outside it.
+    const dialog = field.closest('dialog,[role="dialog"]');
+    if (dialog && !around.has(dialog)) return false;
     // A ticket form next to a chat widget: that Subject has a message field of its own.
     const form = field.form;
     return !form || around.has(form) || !form.querySelector(`textarea, ${CONTENTEDITABLE}`);
@@ -603,6 +607,12 @@ function buttonOf(el) {
   return el?.closest?.('button,[role="button"],[type="button"],[type="submit"],a') || el;
 }
 
+// Telegram's media caption dialogs label their Send button only with its text.
+function buttonLabel(target) {
+  const text = target.matches('button,[role="button"],a') ? (target.textContent || '').trim().slice(0, 40) : '';
+  return (target.getAttribute('aria-label') || target.getAttribute('title') || target.getAttribute('data-tooltip') || text).toLowerCase();
+}
+
 function isSendButton(el) {
   if (!el) return false;
   const target = buttonOf(el);
@@ -611,9 +621,7 @@ function isSendButton(el) {
   const popup = (target.getAttribute('aria-haspopup') || '').toLowerCase();
   if (popup === 'dialog' || popup === 'menu' || popup === 'true' || popup === 'tree' || popup === 'grid') return false;
   if (SEND_BTN_SELECTORS.some(s => { try { return target.matches(s); } catch { return false; } })) return true;
-  // Telegram's media caption dialogs label their Send button only with its text.
-  const text = target.matches('button,[role="button"],a') ? (target.textContent || '').trim().slice(0, 40) : '';
-  const label = (target.getAttribute('aria-label') || target.getAttribute('title') || target.getAttribute('data-tooltip') || text).toLowerCase();
+  const label = buttonLabel(target);
   // A link's text can be a whole chat-list entry ("…can you send me…"): its label must start with Send.
   const words = target.matches('a:not([role="button"])') ? label.match(/^[^\p{L}\d]*\p{L}+/u)?.[0] || '' : label;
   // "send" must appear but not as "send a/an <noun>" (e.g. "Send a gift", "Send an image")
@@ -629,23 +637,28 @@ function isSendButton(el) {
 let settings          = null;  // cached settings
 let lastFocusedEditor = null;  // last editor that had focus — fallback for button clicks
 let allowNextUserSend = null;  // { editor, text, expiresAt } — one real send after manual replay fallback
-let replaying         = false; // a send already checked is being replayed: let it through
+let replaying         = null;  // the held send being replayed: what was decided on goes through
 const pendingLexicalReplacements = new Map();
 const checkedSendEvents = new WeakSet();
 
 // The send being held, from the first finding to the replay (or the encryption of a selection):
-//   editor, scope          the field the send started from; the element of the whole composer
+//   editor, scopes         the field the send started from; the elements that hold all that goes out with it
 //   button | keyEvent | form + submitter   how to send again; none of them: nothing is sent
 //   byUser                 a user's own press started it (needed to replace without asking)
+//   asked                  the user pressed Send in the dialog
 //   fields                 the composer's fields when they were last looked at
-//   kept                   what the user chose to send as it is
+//   kept                   the values the user chose to send as they are
+//   secured, edited        the replacement is done; the text had changed by then
 // While it is set every other send waits. Cancel clears it, and work still running for it stops at
 // the next `op !== pendingSend`.
 let pendingSend = null;
 let lastOpId = 0;
 
+// A frame's send, whose own script has looked at all of its composer.
+const CHECKED_IN_FRAME = { kept: null };
+
 function newOperation(parts) {
-  return { id: ++lastOpId, button: null, keyEvent: null, form: null, submitter: null, scope: null, byUser: false, fields: [], kept: new Set(), ...parts };
+  return { id: ++lastOpId, button: null, keyEvent: null, form: null, submitter: null, scopes: [], byUser: false, fields: [], kept: new Set(), ...parts };
 }
 
 // Our own footer line ("One-time view of secrets: <url>", bold on Discord) is blanked to the same
@@ -672,9 +685,6 @@ function getEditorSecrets(editor) {
   return scans.get(editor).found;
 }
 
-// Text that could not be checked changes with every edit around it, so the choice about it is kept by kind.
-const findingKey = s => (s.id === UNSCANNED ? s.id : s.value);
-
 // The editors in an element, also in its same-origin iframes (Proton's RoosterJS, TinyMCE).
 function editorsIn(root) {
   const query = getActiveEditorQuery();
@@ -684,23 +694,44 @@ function editorsIn(root) {
   return [...root.querySelectorAll(query), ...(root.tagName === 'FORM' ? root.elements : []), ...nodes].map(resolveEditorElement).filter(Boolean);
 }
 
-// A mail's To, Subject and body, or a form's fields, are sent together: the element around the
-// field and the Send button (null: the field is all there is).
-function composerScope(editor, button) {
-  const around = new Set();
-  for (let el = editor; el && !isPageBody(el); el = parentOf(el)) around.add(el);
-  for (let el = button; el && !isPageBody(el); el = parentOf(el)) if (around.has(el)) return el;
-  return mailComposer(editor);
+// To, Cc and Bcc: comboboxes and e-mail fields, which are not message fields anywhere else.
+function recipientsIn(mail) {
+  if (getActiveCustomEditorSelector()) return []; // the user named the field to check
+  const root = mail.closest('form,dialog,[role="dialog"]') || mail;
+  return [...root.querySelectorAll(`${EDITOR_QUERY}, input[type="email"]`)]
+    .filter(el => !passwordInputs.has(el) && !/search/i.test(`${el.type} ${el.getAttribute('role')} ${el.name}`));
 }
+
+// Everything that goes out with a field: what holds both it and the Send button, the message field
+// nearest to that button, the forms of both, the whole mail. None: the field is all there is.
+function composerScopes(editor, button) {
+  const scopes = [mailComposer(editor), button?.form];
+  const around = new Set();
+  for (let el = editor; el && !isPageBody(el); el = parentOf(el)) {
+    around.add(el);
+    if (el.tagName === 'FORM') scopes.push(el);
+  }
+  let nearest = null;
+  for (let el = button; el && !isPageBody(el); el = parentOf(el)) {
+    if (around.has(el)) { scopes.push(el); break; }
+    if (!nearest && editorsIn(el).some(isMessageField)) scopes.push(nearest = el);
+  }
+  return [...new Set(scopes)].filter(Boolean);
+}
+
+const isMessageField = el => el.tagName !== 'INPUT';
 
 // Everything the held send would send. Looked up again each time: apps render their fields anew.
 function composerFindings(op) {
-  const fields = [...new Set(op.scope ? editorsIn(op.scope) : [])];
+  const mail = mailComposer(op.editor);
+  const fields = [...new Set([...op.scopes.flatMap(editorsIn), ...(mail ? recipientsIn(mail) : [])])];
   if (!fields.includes(op.editor)) fields.push(op.editor); // in a shadow root
   op.fields = fields.filter(f => !fields.some(other => other !== f && other.contains(f)));
   const seen = new Set();
-  return op.fields.flatMap(getEditorSecrets).filter(s => !seen.has(findingKey(s)) && seen.add(findingKey(s)));
+  return op.fields.flatMap(getEditorSecrets).filter(s => !seen.has(s.value) && seen.add(s.value));
 }
+
+const undecided = (op, findings) => findings.some(s => !op.kept.has(s.value));
 
 function updateDiscordEditorSensitivity(editor) {
   const el = resolveEditorElement(editor);
@@ -775,10 +806,10 @@ loadSettings();
 
 // Apps act at different points of a press: Gmail's buttons on mouseup after mousedown, Telegram
 // Web A's attachment Send on mousedown, most others on click. A replay goes through all of them.
-function pressButton(btn) {
+function pressButton(btn, op) {
   const init = { bubbles: true, cancelable: true, composed: true, view: window, button: 0 };
   const pointer = { ...init, pointerType: 'mouse', isPrimary: true };
-  replay(() => {
+  replay(op, () => {
     btn.dispatchEvent(new PointerEvent('pointerdown', { ...pointer, buttons: 1 }));
     btn.dispatchEvent(new MouseEvent('mousedown', { ...init, buttons: 1 }));
     btn.dispatchEvent(new PointerEvent('pointerup', pointer));
@@ -787,23 +818,47 @@ function pressButton(btn) {
   });
 }
 
-// The app acts on these events (also a form's submit event) before the call returns.
-function replay(act) {
-  replaying = true;
-  try { act(); } finally { replaying = false; }
+// The app acts on these events before the call returns, and a form's submit event comes meanwhile
+// too: that one is let through only when all of the form was decided on.
+function replay(op, act) {
+  replaying = op;
+  try { act(); } finally { replaying = null; }
 }
 
 // The whole keystroke: some composers send on keypress (React onKeyPress, chatscope) or check
 // keyCode/which === 13 (jQuery-era apps).
-function pressEnter(editor, { ctrlKey, metaKey }) {
+function pressEnter(op) {
+  const { editor, keyEvent: { ctrlKey, metaKey } } = op;
   const init = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, ctrlKey, metaKey,
     bubbles: true, cancelable: true, composed: true }; // composed: out of a shadow root, like a real key
-  replay(() => {
+  const text = getEditorText(editor);
+  replay(op, () => {
     if (editor.dispatchEvent(new KeyboardEvent('keydown', init))) {
       editor.dispatchEvent(new KeyboardEvent('keypress', { ...init, charCode: 13 }));
     }
     editor.dispatchEvent(new KeyboardEvent('keyup', init));
   });
+  // Some apps take keys only from the keyboard, and in some Enter just starts a new line.
+  setTimeout(() => {
+    if (!pendingSend && text.trim() && editor.isConnected && getEditorText(editor) === text) leaveSendToUser(op, 'If it was not sent, press Enter or Send again.');
+  }, 1000);
+}
+
+// The text stays in the composer and the user's own next Enter or click sends it.
+function leaveSendToUser({ editor, secured }, message) {
+  markNextUserSend(editor);
+  showManualSendHint(editor, `${secured ? 'Secured.' : 'Not secured.'} ${message}`);
+}
+
+// Presses the Send button of the composer around a field (or around the frame a field is in).
+// The button can be in the page around this frame: its own script presses it, whose guard would
+// hold a press from here.
+function pressSendNear(el, op) {
+  const button = findSendButtonNear(el);
+  if (!button) return false;
+  if (el.ownerDocument === document && button.ownerDocument !== document) window.parent.postMessage({ __secnote: 'retriggerSend' }, getParentOrigin());
+  else pressButton(button, op);
+  return true;
 }
 
 function endOperation() {
@@ -817,20 +872,20 @@ function finishSend(op) {
   if (op !== pendingSend) return;
   if (!op.editor.isConnected) { endOperation(); showManualSendHint(null, 'The message field was closed. Nothing was sent.'); return; }
   const findings = composerFindings(op);
-  if (findings.some(s => !op.kept.has(findingKey(s)))) { showModal(op, findings); return; }
+  if (undecided(op, findings)) { showModal(op, findings); return; }
   endOperation();
-  const { editor, button, keyEvent, form, submitter } = op;
-  if (!button && !keyEvent && !form) return; // Scan tab: the user sends
-  if (!op.secured) armFallback(null); // sent as typed: also what a link was made for a moment ago
+  const { editor, keyEvent, form, submitter } = op;
+  if (!op.button && !keyEvent && !form) return; // Scan tab: the user sends
+  // Sent as typed: also what a link was made for a moment ago.
+  if (op.kept.size) armFallback(buildBundle([], op.fields.map(getEditorText).join('\n'), op.kept));
 
   if (needsManualSend(editor)) {
     focusEditor(editor);
-    markNextUserSend(editor);
-    showManualSendHint(editor, op.secured ? undefined : 'Not secured. Press Enter or Send again to send it as typed.');
+    leaveSendToUser(op, `Press Enter or Send again${op.secured ? '' : ' to send it as typed'}.`);
     return;
   }
   // The user approved the text as it was; what they typed since is not ready to go.
-  if (op.edited) {
+  if (op.secured && op.edited) {
     focusEditor(editor);
     showManualSendHint(editor, 'Secured, not sent: the text changed meanwhile. Send it again.');
     return;
@@ -840,30 +895,24 @@ function finishSend(op) {
   const marked = isGuardedChatEditor(editor);
   if (marked) editor.dataset.secnoteAllowSendOnce = '1';
   try {
+    const button = op.button?.isConnected ? op.button : null; // apps render it anew with the text
     if (form) {
-      replay(() => form.requestSubmit(submitter?.form === form ? submitter : null));
+      replay(op, () => form.requestSubmit(submitter?.form === form ? submitter : null));
     } else if (button) {
-      pressButton(button);
-    } else if (window !== window.top && getParentOrigin()) {
-      // An editor frame of the page: ask the parent frame to re-trigger (it owns the send button)
-      window.parent.postMessage({ __secnote: 'retriggerSend' }, getParentOrigin());
+      pressButton(button, op);
+    // A synthetic key has isTrusted=false and some frameworks reject it; a button takes a click
+    // from a script. But an Enter only starts a new line for some (Slack and Telegram have a
+    // setting): without a word from the user in the dialog, only the key itself is pressed again.
+    } else if ((op.asked || op.button || mailComposer(editor)) && pressSendNear(editor, op)) {
+      return;
+    } else if (keyEvent) {
+      pressEnter(op);
     } else {
-      // Prefer clicking the send button — synthetic KeyboardEvents have isTrusted=false and
-      // frameworks like Discord's Slate plugin reject them for the send action. A programmatic
-      // button.click() is accepted by React regardless of isTrusted.
-      // querySelectorAll + find(isSendButton) ensures we never accidentally click a button
-      // that merely contains the word "Send" (e.g. Discord's "Send a gift" button).
-      const btn = findSendButtonNear(editor) || firstSendButton();
-      if (btn) pressButton(btn);
-      else pressEnter(editor, keyEvent);
+      leaveSendToUser(op, 'Press Send again.');
     }
   } finally {
     if (marked) delete editor.dataset.secnoteAllowSendOnce;
   }
-}
-
-function firstSendButton() {
-  return [...document.querySelectorAll(SEND_BTN_SELECTORS.join(','))].find(isSendButton) || null;
 }
 
 // ─── Cross-frame message handling ────────────────────────────────────────────
@@ -879,12 +928,10 @@ window.addEventListener('message', async e => {
 
   if (!e.data?.__secnote) return;
 
-  // ── Iframe → parent: re-trigger send (after modal confirm or Ctrl+Enter) ───
-  if (e.data.__secnote === 'retriggerSend' && window === window.top) {
-    if (![...document.querySelectorAll('iframe')].some(f => f.contentWindow === e.source)) return;
-    if (!isActiveSite()) return;
-    const btn = firstSendButton();
-    if (btn) pressButton(btn);
+  // ── Iframe → parent: press Send of the composer the frame is in ───
+  if (e.data.__secnote === 'retriggerSend') {
+    const frame = [...document.querySelectorAll('iframe')].find(f => f.contentWindow === e.source);
+    if (frame && isActiveSite() && !pressSendNear(frame, CHECKED_IN_FRAME)) showManualSendHint(frame, 'Not sent. Press Send again.');
   }
 });
 
@@ -912,7 +959,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       pickBestEditor(document.querySelectorAll(getActiveEditorQuery())) ||
       findEditorInSameOriginFrames();
     if (!editor) return;
-    const op = newOperation({ editor, byUser: true });
+    const op = newOperation({ editor, byUser: true, scopes: composerScopes(editor, findSendButtonNear(editor)) });
     const findings = composerFindings(op);
     if (findings.length && !pendingSend) holdSend(op, findings);
     sendResponse({ found: findings.length }); // a frame without a message field leaves the answer to the others
@@ -1067,7 +1114,7 @@ function loadAppIcon(img) {
 function buildModalHTML(secrets, defaultTtl, kept) {
   const items = secrets.map((s, i) => `
     <li class="secret-item" data-idx="${i}">
-      <input type="checkbox" id="s${i}"${kept.has(findingKey(s)) ? '' : ' checked'}>
+      <input type="checkbox" id="s${i}"${kept.has(s.value) ? '' : ' checked'}>
       <label class="secret-meta" for="s${i}">
         <span class="secret-type">${escHtml(s.type)}</span>
         <span class="secret-value">${escHtml(s.maskedValue || maskValue(s.value))}</span>
@@ -1173,10 +1220,14 @@ function showModal(op, secrets, error = null) {
   modalKeyDoc = targetDoc;
   targetDoc.addEventListener('keydown', modalKeyHandler, true);
 
+  // Keys pressed in the dialog are not for the page: mail apps send on Ctrl+Enter anywhere in it.
+  for (const type of ['keydown', 'keypress', 'keyup']) overlay.addEventListener(type, e => e.stopPropagation());
+
   // Only the user decides: the dialog's shadow root is open to the page, and a script there could
   // send the raw text, or click Secure itself and read the server address from the inserted link.
   const decide = selected => {
-    op.kept = new Set(secrets.filter(s => !selected.includes(s)).map(findingKey));
+    op.asked = true;
+    op.kept = new Set(secrets.filter(s => !selected.includes(s)).map(s => s.value));
   };
   sendAsIs.addEventListener('click', e => {
     if (!e.isTrusted) return;
@@ -1214,53 +1265,100 @@ function isEventFromExtensionUi(e) {
 
 // ─── Bundle helpers ───────────────────────────────────────────────────────────
 
-// Arms the page-world interceptor: for a while it replaces these values in what the app sends. Some
-// chat apps send from an internal model, a worker, or a request body built before our change to the
-// editor has fully propagated. An event, not postMessage: it must be in place before the first edit,
-// as an editor can send in the middle of the replacement. Without a bundle it is off.
-function armFallback(bundle) {
-  window.dispatchEvent(new CustomEvent('secnote-fallback', {
-    detail: JSON.stringify(bundle && { pattern: bundle.pattern.source, placeholders: bundle.placeholders, url: bundle.url, chosen: !!bundle.secrets[0].chosen }),
-  }));
+// The page-world interceptor replaces these values in what the app sends. Some chat apps send from an
+// internal model, a worker, or a request body built before our change to the editor has fully
+// propagated. An event, not postMessage: it must be in place before the first edit, as an editor can
+// send in the middle of the replacement. A bundle stays for a while, and as long as its placeholders
+// are in the composer the user's next press renews it: that press may be the send.
+const FALLBACK_MS = 30_000;
+let fallback = []; // bundles, the newest first: it has the last word on a value
+
+function armFallback(added = null) {
+  const now = Date.now();
+  if (added) fallback.unshift(added);
+  for (const b of fallback) {
+    if (b === added || b.fields.some(f => f.isConnected && b.items.some(i => i.placeholder && getEditorText(f).includes(i.placeholder)))) b.until = now + FALLBACK_MS;
+  }
+  fallback = fallback.filter(b => b.until > now).slice(0, 20);
+  const items = new Map();
+  for (const { items: list, url, until } of fallback) {
+    for (const item of list) if (!items.has(item.value)) items.set(item.value, { ...item, url, until });
+  }
+  window.dispatchEvent(new CustomEvent('secnote-fallback', { detail: JSON.stringify([...items.values()].sort(longestFirst)) }));
+}
+
+function disarmFallback(bundle) {
+  fallback = fallback.filter(b => b !== bundle);
+  armFallback();
+}
+
+for (const type of ['keydown', 'pointerdown', 'click']) {
+  window.addEventListener(type, e => { if (fallback.length && (type !== 'keydown' || e.key === 'Enter')) armFallback(); }, true);
 }
 
 // How a character of a value can look in the editor or in an HTML body the app sends.
 const AS_HTML = { '&': '&(?:amp;)?', '<': '(?:<|&lt;)', '>': '(?:>|&gt;)', '"': '(?:"|&quot;|&#34;)', "'": "(?:'|&#39;|&apos;)" };
 
+const longestFirst = (a, b) => b.value.length - a.value.length;
+
+// The edges of a code of digits: it counts on its own only, not inside a longer number and not in a
+// placeholder. In request data and addresses an id, a date or a path is no code either.
+const EDGES = {
+  none: ['', ''],
+  number: ['(?<!\\d|\\{SC:)', '(?!\\d)'],
+  word: ['(?<![\\p{L}\\p{N}_+/-]|\\d[.,:]|\\{SC:)', '(?![\\p{L}\\p{N}_+/-]|[.,:]\\d)'],
+};
+const MAX_WORDS = 5000; // about where a pattern of them stops to compile
+
+// What to look for in the message `text`: `source` in the composer, `strict` in all the rest.
+// Whitespace matches any whitespace (a PEM block has other line breaks in a mail body than in a
+// textarea) and the tags between two lines of HTML.
+function patternItem({ value, placeholder = null, chosen = false }, text) {
+  const words = value.trim().split(/\s+/);
+  if (words.length > MAX_WORDS) return null;
+  const core = words.map(word =>
+    word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[&<>"']/g, c => AS_HTML[c])).join('(?:\\s|&nbsp;|<[^<>]{0,200}>)+');
+  const within = edges => EDGES[edges].join(core);
+  const count = edges => [...text.matchAll(new RegExp(within(edges), 'gu'))].length;
+  let edges = 'none', strictEdges = 'none';
+  // The user may have selected a part of a number; "PIN-4821" is a code with a "-" before it.
+  if (/^\d+$/.test(value) && count('number')) {
+    edges = 'number';
+    strictEdges = count('word') === count('number') ? 'word' : 'number';
+  }
+  return { value, placeholder, chosen, source: within(edges), strict: within(strictEdges) };
+}
+
 // Finds every copy of the values, the longest first, so that a value inside a longer one is not cut
-// out of it. Whitespace matches any whitespace (a PEM block has other line breaks in a mail body
-// than in a textarea) and the tags between two lines of HTML. A code of digits only counts on its own:
-// not inside a longer number, and not in a placeholder.
-function valuePattern(secrets) {
-  const one = ({ value, chosen }) => {
-    const text = value.trim().split(/\s+/).map(word =>
-      word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[&<>"']/g, c => AS_HTML[c])).join('(?:\\s|&nbsp;|<[^<>]{0,200}>)+');
-    return /^\d+$/.test(value) && !chosen ? `((?<!\\d|\\{SC:)${text}(?!\\d))` : `(${text})`;
-  };
-  return new RegExp(secrets.map(one).join('|'), 'g');
+// out of it.
+function patternOf(items, key = 'source') {
+  return new RegExp(items.map(item => `(${item[key]})`).join('|'), 'gu');
 }
 
 // Numbers the secrets after any {SC:NNNN} already in the message (an earlier secured part keeps its
-// own link and numbers). Returns the note's text and what replaces the values.
-function buildBundle(secrets, messageText) {
-  let counter = Math.max(0, ...[...messageText.matchAll(/\{SC:(\d{4})\}/g)].map(m => Number(m[1])));
-  const numbered = secrets.map(s => ({ ...s, scId: String(++counter).padStart(4, '0') }));
-  const longestFirst = [...numbered].sort((a, b) => b.value.length - a.value.length);
+// own link and numbers). Returns the note's text and what replaces the values. What the user leaves
+// as it is is matched too, without a placeholder: a shorter secret is not cut out of it.
+function buildBundle(secrets, text, kept = []) {
+  let counter = Math.max(0, ...[...text.matchAll(/\{SC:(\d{4})\}/g)].map(m => Number(m[1])));
+  const numbered = secrets.map(s => ({ ...s, placeholder: `{SC:${String(++counter).padStart(4, '0')}}` }));
+  const items = [...numbered, ...[...kept].map(value => ({ value }))].map(s => patternItem(s, text));
+  if (items.slice(0, secrets.length).includes(null)) throw new Error('This text is too long to be secured in one piece. Send it as a file, or shorten it.');
+  const sorted = items.filter(Boolean).sort(longestFirst);
   return {
-    noteText: numbered.map(s => `SC:${s.scId} [${s.type}]: ${s.value}`).join('\n'),
-    secrets,
-    pattern: valuePattern(longestFirst),
-    placeholders: longestFirst.map(s => `{SC:${s.scId}}`),
+    noteText: numbered.map(s => `${s.placeholder.slice(1, -1)} [${s.type}]: ${s.value}`).join('\n'),
+    items: sorted,
+    pattern: patternOf(sorted),
     url: '',
+    fields: [],
   };
 }
 
 function placeholderFor(bundle, groups) {
-  return bundle.placeholders[groups.findIndex(g => g !== undefined)];
+  return bundle.items[groups.findIndex(g => g !== undefined)].placeholder;
 }
 
 function applyBundleToText(text, bundle, editor, footer) {
-  const out = text.replace(bundle.pattern, (_, ...groups) => placeholderFor(bundle, groups));
+  const out = text.replace(bundle.pattern, (match, ...groups) => placeholderFor(bundle, groups) ?? match);
   return footer ? out.trimEnd() + (editor.tagName === 'INPUT' ? ' ' : '\n') + footer : out;
 }
 
@@ -1284,7 +1382,7 @@ function selectEditorContents(editor) {
 }
 
 function hasUnprotectedSecrets(editor, bundle) {
-  return getEditorText(editor).search(bundle.pattern) !== -1;
+  return [...getEditorText(editor).matchAll(bundle.pattern)].some(m => placeholderFor(bundle, m.slice(1)));
 }
 
 function dispatchModelReplacementEvents(editor, text, bundle) {
@@ -1343,7 +1441,7 @@ function setVisibleContentEditableText(editor, text) {
 // An empty composer is not a secured one.
 function isSecuredEditorText(editor, bundle) {
   const current = getEditorText(editor);
-  return bundle.placeholders.some(p => current.includes(p)) && !hasUnprotectedSecrets(editor, bundle);
+  return bundle.items.some(i => i.placeholder && current.includes(i.placeholder)) && !hasUnprotectedSecrets(editor, bundle);
 }
 
 // Lexical (WhatsApp Web, or any custom site) keeps its own model; interceptor.js updates it.
@@ -1566,18 +1664,12 @@ function replaceContentEditableText(editor, text, bundle) {
 //    causes "Editor is already disposed" on RoosterJS when full content is replaced.
 const FORMATTING = 'b,strong,i,em,u,s,a,ul,ol,blockquote,pre,code,img,table,h1,h2,h3,h4,[style]';
 
-function applyBundleToEditor(editor, bundle, footer) {
-  const text = applyBundleToText(getEditorText(editor), bundle, editor, footer);
-  if (!editor.isContentEditable) {
-    setEditorText(editor, text);
-    return !hasUnprotectedSecrets(editor, bundle);
-  }
-
-  // ── Slate path ────────────────────────────────────────────────────────────────
-  // data-slate-editor may be present with an empty value (falsy string) in newer
-  // Slate builds, so check attribute presence rather than the dataset value.
-  // Also cover Discord's Slate textbox which may lack the attribute entirely.
-  const isModelDrivenChatEditor = isSlateEditor(editor) ||
+// ── Slate path ──────────────────────────────────────────────────────────────────
+// data-slate-editor may be present with an empty value (falsy string) in newer
+// Slate builds, so check attribute presence rather than the dataset value.
+// Also cover Discord's Slate textbox which may lack the attribute entirely.
+function keepsOwnModel(editor) {
+  return isSlateEditor(editor) ||
     editor.getAttribute('data-lexical-editor') === 'true' ||
     isWhatsAppEditor(editor) ||
     isSlackEditor(editor) ||
@@ -1586,9 +1678,18 @@ function applyBundleToEditor(editor, bundle, footer) {
     isPasteModelEditor(editor) ||
     // Any other plain-text composer may keep its own model that only sees typing-like edits
     // (Element's rich text composer); a mail body or formatted text keeps its formatting,
-    // signature and quote with the text-node edit below.
+    // signature and quote with the text-node edit.
     (!mailComposer(editor) && !editor.querySelector(FORMATTING));
-  if (isModelDrivenChatEditor) return replaceContentEditableText(editor, text, bundle);
+}
+
+function applyBundleToEditor(editor, bundle, footer) {
+  const text = applyBundleToText(getEditorText(editor), bundle, editor, footer);
+  if (!editor.isContentEditable) {
+    setEditorText(editor, text);
+    return !hasUnprotectedSecrets(editor, bundle);
+  }
+
+  if (keepsOwnModel(editor)) return replaceContentEditableText(editor, text, bundle);
 
   // ── DOM path (RoosterJS, generic) ───────────────────────────────────────────
   if (!replaceInDom(editor, bundle)) return false;
@@ -1628,9 +1729,11 @@ function replaceInDom(editor, bundle) {
   const { text, parts } = flattenText(editor);
   // All or nothing: a value that is shown but not found here leaves the text as it is.
   const shown = getEditorText(editor);
-  if (bundle.secrets.map(s => valuePattern([s])).some(one => shown.search(one) !== -1 && text.search(one) === -1)) return false;
+  if (bundle.items.some(i => shown.search(patternOf([i])) !== -1 && text.search(patternOf([i])) === -1)) return false;
   // From the last to the first: what is still to be replaced keeps its place.
   for (const match of [...text.matchAll(bundle.pattern)].reverse()) {
+    const placeholder = placeholderFor(bundle, match.slice(1));
+    if (!placeholder) continue;
     const end = match.index + match[0].length;
     const inside = parts.filter(p => p.start < end && p.start + p.node.length > match.index);
     const first = inside[0];
@@ -1639,15 +1742,16 @@ function replaceInDom(editor, bundle) {
     range.setStart(first.node, match.index - first.start);
     range.setEnd(last.node, end - last.start);
     range.deleteContents();
-    first.node.insertData(match.index - first.start, placeholderFor(bundle, match.slice(1)));
+    first.node.insertData(match.index - first.start, placeholder);
   }
   // The address behind a link (href, Gmail's data-saferedirecturl) can hold the value too.
+  const inAddress = patternOf(bundle.items.filter(i => i.placeholder), 'strict');
   for (const el of editor.querySelectorAll('*')) {
     for (const { name, value } of [...el.attributes]) {
       if (/^(?:id|class|style)$/.test(name)) continue;
       let decoded = value;
       try { decoded = decodeURIComponent(value); } catch {}
-      if (value.search(bundle.pattern) !== -1 || decoded.search(bundle.pattern) !== -1) el.removeAttribute(name);
+      if (value.search(inAddress) !== -1 || decoded.search(inAddress) !== -1) el.removeAttribute(name);
     }
   }
   return true;
@@ -1680,12 +1784,54 @@ async function applyBundleToEditorAsync(editor, bundle, footer) {
 
 // ─── Secure ───────────────────────────────────────────────────────────────────
 
+const settle = ms => new Promise(r => setTimeout(r, ms));
+
+// The letter or digit on each side of every copy of a selected text: typed on, it is another secret.
+function edgesOf(item, text) {
+  return [...text.matchAll(patternOf([item]))].map(m => [text[m.index - 1], text[m.index + m[0].length]]
+    .map(c => (/[\p{L}\p{N}]/u.test(c ?? '') ? c : ' ')).join(''));
+}
+
+// Everything that should be in a field is there: the link and each placeholder as often as they
+// should be, and all the words around them in their order. Editors change line breaks, spaces and
+// quotes, and the user may have typed on: neither counts.
+function holdsText(field, { wanted, marks }) {
+  if (!field.isConnected) return false;
+  const plain = t => t.replace(/[\u200b\u2060\ufeff]/g, '');
+  const text = plain(getEditorText(field));
+  const count = (t, mark) => t.split(mark).length;
+  let at = 0;
+  return marks.every(mark => count(text, mark) === count(wanted, mark)) && (plain(wanted).match(/[\p{L}\p{N}]+/gu) || [])
+    .every(word => { const found = text.indexOf(word, at); at = found + word.length; return found !== -1; });
+}
+
+// Puts back what the user had typed.
+async function restoreDraft({ field, text, nodes }) {
+  if (!field.isConnected || getEditorText(field) === text) return;
+  if (!nodes) {
+    setEditorText(field, text);
+    if (field.value !== text) field.value = text; // the app cut it again on the event: at least it is shown
+    return;
+  }
+  if (keepsOwnModel(field)) {
+    const wanted = { wanted: text, marks: [] };
+    const asBundle = { items: [{ placeholder: text.match(/\S+/)?.[0] ?? '' }], pattern: /(?!)/gu };
+    if (isLexicalEditor(field)) await requestPageLexicalReplaceAsync(field, text);
+    else replaceContentEditableText(field, text, asBundle);
+    await settle(80);
+    if (holdsText(field, wanted)) return;
+  }
+  field.replaceChildren(...nodes);
+  field.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText' }));
+}
+
 // Makes one note of the chosen findings and puts their placeholders and the link into the
 // composer's fields. Returns false when the user cancelled meanwhile; throws the reason when it
-// did not work, and nothing may be sent then.
+// did not work: the fields are as they were then, and nothing may be sent.
 async function secureFindings(op, secrets, onReplace = () => {}) {
-  const draft = op.fields.map(getEditorText);
-  const bundle = buildBundle(secrets, draft.join('\n'));
+  op.secured = op.edited = false;
+  const draft = op.fields.map(getEditorText).join('\n');
+  const bundle = buildBundle(secrets, draft, op.kept);
   let resp;
   try { resp = await safeSend({ action: 'secureText', text: bundle.noteText, ttl: op.ttl, opId: op.id }); }
   catch { throw new Error('Extension was reloaded — please refresh this page.'); }
@@ -1694,27 +1840,50 @@ async function secureFindings(op, secrets, onReplace = () => {}) {
   bundle.url = resp.url;
 
   // The user can go on typing while the note is made: work with the text as it is now, and touch
-  // nothing if a value is gone from it.
-  const now = op.fields.map(getEditorText);
-  op.edited = now.some((text, i) => text !== draft[i]);
-  const missing = secrets.some(s => !now.some(text => text.search(valuePattern([s])) !== -1));
-  if (missing || !op.fields.every(f => f.isConnected)) {
+  // nothing if a value in it is no longer the one in the note ("…zT" became "…zTX9").
+  const found = new Set(composerFindings(op).map(s => s.value));
+  const now = op.fields.map(getEditorText).join('\n');
+  op.edited = now !== draft;
+  const intact = item => {
+    if (!item.chosen) return (!op.edited || found.has(item.value)) && now.search(patternOf([item])) !== -1;
+    const before = new Set(edgesOf(item, draft));
+    const after = edgesOf(item, now);
+    return after.length > 0 && after.every(edge => before.has(edge));
+  };
+  if (!bundle.items.every(item => !item.placeholder || intact(item))) {
     throw new Error('The text changed while the link was made. Nothing was replaced or sent.');
   }
 
   onReplace();
-  const targets = op.fields.filter((_, i) => now[i].search(bundle.pattern) !== -1);
-  // The link goes next to the placeholders, but not into a Subject line when the body gets it. The
-  // body is first then: if it fails, the Subject is not left with a placeholder nobody has a link for.
-  const long = targets.filter(f => f.tagName !== 'INPUT');
-  targets.sort((a, b) => long.includes(b) - long.includes(a));
+  const targets = op.fields.filter(f => hasUnprotectedSecrets(f, bundle));
+  // The link goes next to the placeholders, but not into a Subject line when the body gets it.
+  const long = targets.filter(isMessageField);
   const footer = `${isDiscordEditor(op.editor) ? '**One-time view of secrets:**' : 'One-time view of secrets:'} ${bundle.url}`;
+  const marks = [bundle.url, ...bundle.items.map(i => i.placeholder).filter(Boolean)];
+  const drafts = targets.map(field => {
+    const text = getEditorText(field);
+    const ownFooter = !long.length || long.includes(field) ? footer : '';
+    return { field, text, nodes: field.isContentEditable ? [...field.childNodes].map(n => n.cloneNode(true)) : null,
+      footer: ownFooter, wanted: applyBundleToText(text, bundle, field, ownFooter), marks };
+  });
+  bundle.fields = targets;
   armFallback(bundle);
-  for (const field of targets) {
-    if (await applyBundleToEditorAsync(field, bundle, !long.length || long.includes(field) ? footer : '')) continue;
-    armFallback(null);
-    const detail = field.dataset.secnoteLastReplaceError;
-    throw new Error(`Could not replace the secret in this composer${detail ? ` (${detail})` : ''}. The message was not sent.`);
+  try {
+    for (const { field, footer } of drafts) {
+      if (await applyBundleToEditorAsync(field, bundle, footer)) continue;
+      const detail = field.dataset.secnoteLastReplaceError;
+      throw new Error(`Could not replace the secret in this composer${detail ? ` (${detail})` : ''}. Nothing was sent.`);
+    }
+    // Some apps cut the text, or take the old one back, a moment later.
+    await settle(80);
+    composerFindings(op); // a field drawn anew
+    if (!drafts.every(d => [d.field, ...op.fields].some(f => holdsText(f, d))) || op.fields.some(f => hasUnprotectedSecrets(f, bundle))) {
+      throw new Error('The message field did not keep the whole text with the link, so your text was put back. Nothing was sent.');
+    }
+  } catch (err) {
+    disarmFallback(bundle);
+    for (const d of drafts) await restoreDraft(d);
+    throw err;
   }
   op.secured = true;
   return true;
@@ -1731,7 +1900,7 @@ async function secureAndSend(op, secrets, onReplace) {
   if (op !== pendingSend) return;
   if (!error) {
     hideModal();
-    setTimeout(finishSend, 80, op);
+    finishSend(op);
     return;
   }
   const findings = composerFindings(op);
@@ -1763,7 +1932,8 @@ async function encryptSelection() {
   if (!value) return { success: false, error: 'Select the text to encrypt in a message field first.' };
   if (pendingSend) return { success: false, error: 'SMP is busy, try again in a moment.' };
   const secret = { value, type: 'Selected text', chosen: true };
-  if (getEditorText(editor).search(valuePattern([secret])) === -1) return { success: false, error: 'Select text within one paragraph.' };
+  const item = patternItem(secret, getEditorText(editor));
+  if (item && getEditorText(editor).search(patternOf([item])) === -1) return { success: false, error: 'Select text within one paragraph.' };
   const op = pendingSend = newOperation({ editor, fields: [editor], ttl: settings?.ttl });
   try {
     await secureFindings(op, [secret]);
@@ -1781,8 +1951,7 @@ let progressHost = null;
 
 function showButtonProgress(button) {
   hideButtonProgress();
-  const ref = button || firstSendButton();
-  if (!ref) return;
+  const ref = button || findSendButtonNear(pendingSend.editor) || pendingSend.editor;
   const rect = ref.getBoundingClientRect();
 
   progressHost = document.createElement('div');
@@ -1911,21 +2080,35 @@ function handleSendKeydown(e) {
   if (replaying || !isSendKeyEvent(e)) return;
   if (pendingSend) { hold(e); return; }
 
-  const editor = resolveEventEditor(e);
+  const modified = e.ctrlKey || e.metaKey;
+  const target = eventTarget(e);
+  const field = resolveEventEditor(e);
+  const editor = field || (modified ? mailFieldFor(target) : null);
   if (!editor || isAllowedUserSend(editor, true)) return;
   // Enter in a single-line form field submits the form; a replayed key event would not (a mail's
   // Subject can be in a form without the body: there the key goes to the app). In a chat Enter sends
-  // this editor; Ctrl/Cmd+Enter is how a mail or a form with several fields is sent.
+  // this editor, or what its Send button sends; Ctrl/Cmd+Enter is how a mail or a form with several
+  // fields is sent.
   const form = editor.tagName === 'INPUT' && !mailComposer(editor) ? editor.form : null;
-  const modified = e.ctrlKey || e.metaKey;
+  const button = findSendButtonNear(editor);
   const op = newOperation({
-    editor, form, keyEvent: { ctrlKey: e.ctrlKey, metaKey: e.metaKey }, byUser: isUsersOwn(e),
-    scope: form || (modified ? composerScope(editor, findSendButtonNear(editor)) : null),
+    editor, form, keyEvent: { ctrlKey: e.ctrlKey, metaKey: e.metaKey },
+    byUser: isUsersOwn(e) && (!!field || !!mailComposer(editor)?.contains(target)),
+    scopes: form ? [form] : button || modified ? composerScopes(editor, button) : [],
   });
   const findings = composerFindings(op);
   if (findings.length === 0) return;
   hold(e);
   holdSend(op, findings);
+}
+
+// Ctrl/Cmd+Enter sends a mail from any of its controls (the To field, a button), and in an app that
+// listens on the whole page from outside of it too: the message field of that mail.
+function mailFieldFor(target) {
+  const mail = mailComposer(target);
+  const own = mail ? editorsIn(mail) : [];
+  const last = lastFocusedEditor?.isConnected && mailComposer(lastFocusedEditor) ? lastFocusedEditor : null;
+  return !own.length || own.includes(last) ? last : pickBestEditor(own);
 }
 
 window.addEventListener('keydown', handleSendKeydown, true);
@@ -1938,7 +2121,9 @@ function handlePageGuardSend(e) {
   const editor = resolveEventEditor(e);
   if (!editor) return;
   updateDiscordEditorSensitivity(editor);
-  const op = newOperation({ editor, byUser: isUsersOwn(e), keyEvent: { ctrlKey: !!e.detail?.ctrlKey, metaKey: !!e.detail?.metaKey } });
+  const button = e.detail?.click ? findSendButtonNear(editor) : null;
+  const op = newOperation({ editor, button, scopes: button ? composerScopes(editor, button) : [], byUser: isUsersOwn(e),
+    keyEvent: { ctrlKey: !!e.detail?.ctrlKey, metaKey: !!e.detail?.metaKey } });
   const findings = composerFindings(op);
   if (findings.length) holdSend(op, findings);
 }
@@ -1955,18 +2140,18 @@ document.addEventListener('input', e => {
 // a secret is held back, and the dialog opens on its click, where the replay picks up.
 // A <div role=button> (Gmail) handles Enter and Space itself, no click follows: there the key press
 // is the one that opens the dialog.
-let lastUserPress = null; // { target, at } of the user's last click or key
+let lastUserPress = null; // { target, enter, at } of the user's last click or Enter
 
 function handleSendButtonPress(e) {
   if (replaying || isEventFromExtensionUi(e)) return;
   const isKey = e.type === 'keydown' || e.type === 'keyup';
   const target = eventTarget(e);
   if (isKey && ((e.key !== 'Enter' && e.key !== ' ') || !target?.closest || target.closest(`button,a[href],input,textarea,select,summary,${CONTENTEDITABLE}`))) {
-    if (e.isTrusted && e.type === 'keydown') lastUserPress = { target, at: Date.now() };
+    if (e.isTrusted && e.type === 'keydown' && e.key === 'Enter') lastUserPress = { target, enter: true, at: Date.now() };
     return;
   }
   const opens = e.type === 'click' || e.type === 'keydown';
-  if (opens && e.isTrusted) lastUserPress = { target, at: Date.now() };
+  if (opens && e.isTrusted) lastUserPress = { target, enter: e.key === 'Enter', at: Date.now() };
   if (!opens && !isKey && e.button !== 0) return;
   if (pendingSend) {
     if ((e.type === 'click' && modalHost) || isSendButton(target)) hold(e);
@@ -1984,7 +2169,7 @@ function handleSendButtonPress(e) {
   // After the dialog on Discord and WhatsApp: the user's own send (checked on every event of the
   // press, used up by its click).
   if (isAllowedUserSend(editor, opens)) return;
-  const op = newOperation({ editor, button, byUser: isUsersOwn(e), scope: near && composerScope(editor, button) });
+  const op = newOperation({ editor, button, byUser: isUsersOwn(e), scopes: composerScopes(editor, button) });
   const findings = composerFindings(op);
   if (findings.length === 0) return;
   hold(e);
@@ -1996,31 +2181,46 @@ for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click',
 }
 
 window.addEventListener('submit', e => {
-  if (replaying) return;
+  // The app's own submit after our press on its button or Enter: the form may hold more than that.
+  if (replaying && !replaying.kept) return;
   if (pendingSend) { hold(e); return; }
   const form = e.target;
   if (!isActiveSite() || form?.tagName !== 'FORM') return;
 
   // A form's fields go out together (a subject line can sit next to the message body).
-  const editor = pickBestEditor(editorsIn(form).filter(ed => getEditorSecrets(ed).length));
+  const fields = editorsIn(form);
+  const editor = pickBestEditor(fields.filter(ed => getEditorSecrets(ed).length)) || pickBestEditor(fields);
   if (!editor) return;
-  // A submit event is trusted even when a script asked for it; the user's press in this form is not.
-  const pressed = lastUserPress && Date.now() - lastUserPress.at < 1000 && form.contains(lastUserPress.target);
-  const op = newOperation({ editor, form, submitter: e.submitter, scope: form, byUser: !!pressed });
+  // A submit event is trusted even when a script asked for it; the user's Enter in this form, or
+  // press on its submit button, is not.
+  const { target, enter, at } = lastUserPress || {};
+  const button = target && buttonOf(target);
+  const byUser = Date.now() - at < 1000 && (enter ? form.contains(target) : button.type === 'submit' && button.form === form);
+  const op = newOperation({ editor, form, submitter: e.submitter, scopes: [form], byUser, kept: new Set(replaying?.kept) });
+  const findings = composerFindings(op);
+  if (!undecided(op, findings)) return;
   hold(e);
-  holdSend(op, composerFindings(op));
+  holdSend(op, findings);
 }, true);
 
-// Walk up from editor to find the nearest send button in the same composer container.
+// "Send feedback", "Send invite": a Send of something else.
+const SENDS_ELSE = /\bsend\s+(?!(?:message|msg|now|reply|mail|e-?mail|comment|text|chat|prompt|question|to|as|via|with)\b)\p{L}/iu;
+
+// The Send button of the field's own composer: on the way up from the field, inside the dialog it is
+// in, labelled as nothing else, and with no other message field nearer to it.
 function findSendButtonNear(editor) {
-  let el = editor;
-  for (let i = 0; el && i < 20 && !isPageBody(el); i++, el = parentOf(el)) {
-    for (const sel of SEND_BTN_SELECTORS) {
-      try {
-        const btn = el.querySelector(sel);
-        if (btn && isSendButton(btn)) return btn;
-      } catch {}
-    }
+  const around = new Set();
+  for (let el = editor; el && !isPageBody(el); el = parentOf(el)) around.add(el);
+  const isOurs = button => {
+    const label = buttonLabel(buttonOf(button));
+    if (!isSendButton(button) || (label && (SENDS_ELSE.test(label) || !(/\bsend\b/.test(label) || SEND_LABEL.test(label))))) return false;
+    for (let el = button; el && !around.has(el); el = parentOf(el)) if (editorsIn(el).some(isMessageField)) return false;
+    return true;
+  };
+  for (const el of [...around].slice(1, 21)) {
+    const button = [...el.querySelectorAll(SEND_BTN_SELECTORS.join(','))].find(isOurs);
+    if (button) return button;
+    if (el.matches('dialog,[role="dialog"]')) return null;
   }
   return null;
 }

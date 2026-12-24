@@ -11,63 +11,76 @@ const read = file => readFileSync(join(__dirname, '../source', file), 'utf8');
 const bridge = read('bridge.js');
 const interceptor = read('interceptor.js');
 
-// The functions of bridge.js that say what to replace.
-const { buildBundle } = vm.runInNewContext(
-  `${bridge.slice(bridge.indexOf('const AS_HTML'), bridge.indexOf('function placeholderFor'))}; ({ buildBundle })`);
+const between = (from, to) => bridge.slice(bridge.indexOf(from), bridge.indexOf(to));
 const LINK = `https://notes.example/?p=${'A'.repeat(22)}#${'B'.repeat(43)}`;
+const LINK2 = `https://notes.example/?p=${'E'.repeat(22)}#${'F'.repeat(43)}`;
+const footer = (link = LINK) => `\nOne-time view of secrets: ${link}`;
 
-// The script on a page of app.chat.test; `out` collects what leaves it.
-function page(...values) {
+// The script on a page of app.chat.test, with the part of bridge.js that tells it what to replace;
+// `out` collects what leaves the page.
+function page(values = [], { host = 'app.chat.test', ms = 30_000 } = {}) {
   const out = [];
   const listeners = {};
-  class XMLHttpRequest { open() {} send(body) { out.push(body); } }
+  const types = new Map();
+  class XMLHttpRequest { open() {} setRequestHeader(name, value) { types.set(name, value); } send(body) { out.push(body); } }
   class Port { postMessage(message) { out.push(message); } }
   class WebSocket { constructor(url) { this.url = url; } send(data) { out.push(data); } }
   const window = {
-    crypto, URL, URLSearchParams, FormData, File, Request, Map, Array, Object, XMLHttpRequest, WebSocket,
+    crypto, URL, URLSearchParams, FormData, File, Blob, Request, Headers, Map, Array, Object, XMLHttpRequest, WebSocket, clearTimeout,
+    setTimeout: (fn, ms) => (ms > 5000 ? setTimeout(fn, ms).unref() : setTimeout(fn, ms)),
     Node: class {}, Window: class {}, Worker: Port, MessagePort: class extends Port {}, BroadcastChannel: class extends Port {},
-    location: { hostname: 'app.chat.test' }, document: { baseURI: 'https://app.chat.test/room', addEventListener() {} },
+    location: { hostname: host }, document: { baseURI: `https://${host}/room`, addEventListener() {} },
     navigator: { sendBeacon(url, data) { out.push(data); } },
     addEventListener: (type, fn) => (listeners[type] ||= []).push(fn),
-    fetch: async (input, init) => { out.push(init?.body ?? (input instanceof Request ? await input.text() : undefined)); },
+    fetch: async (input, init) => { out.push(init?.body ?? (input instanceof Request ? input : undefined)); },
   };
   window.window = window;
   vm.runInNewContext(interceptor, window);
-  const arm = (list, extra) => {
-    const { pattern, placeholders } = buildBundle(list.map(value => ({ value, type: 'Password' })), '');
-    listeners['secnote-fallback'][0]({ detail: JSON.stringify({ pattern: pattern.source, placeholders, url: LINK, ...extra }) });
+  const armed = []; // what the page world was told, each time
+  const { buildBundle, armFallback } = vm.runInNewContext(`${between('const AS_HTML', 'function textToHtml')}
+    ${between('const FALLBACK_MS', 'function disarmFallback').replace('30_000', ms)}; ({ buildBundle, armFallback })`, {
+    window: { dispatchEvent: e => { armed.push(JSON.parse(e.detail)); listeners['secnote-fallback'][0](e); } },
+    CustomEvent: class { constructor(type, { detail }) { this.detail = detail; } },
+    getEditorText: field => field.text,
+  });
+  // As after Secure & Send of a message `text`, in which the user left `kept` as it is.
+  const arm = (list, { text = list.join(' '), kept = [], url = LINK, chosen = false, fields = [] } = {}) => {
+    const bundle = buildBundle(list.map(value => ({ value, type: 'Password', chosen })), text, kept);
+    armFallback(Object.assign(bundle, { url, fields }));
   };
   if (values.length) arm(values);
-  const post = (body, url = '/api/send') => window.fetch(url, { method: 'POST', body }).then(() => out.at(-1));
-  return { window, out, arm, post, off: () => listeners['secnote-fallback'][0]({ detail: 'null' }) };
+  const post = (body, url = '/api/send', headers = {}) => window.fetch(url, { method: 'POST', body, headers }).then(() => out.at(-1));
+  return { window, out, arm, post, armed, renew: () => armFallback() };
 }
+const FORM = { 'content-type': 'application/x-www-form-urlencoded' };
 
 test('fallback: the secret is found however the app writes its message', async () => {
   const key = '-----BEGIN KEY-----\nab/c+d "e" <f> & g\n-----END KEY-----';
-  const { window, out, post } = page(key);
-  const secured = `key: {SC:0001}\nOne-time view of secrets: ${LINK}`;
+  const { window, out, post } = page([key]);
+  const secured = `key: {SC:0001}${footer()}`;
   assert.deepEqual(JSON.parse(await post(JSON.stringify({ text: `key: ${key}` }))), { text: secured });
   // JSON in a JSON string (Slack's blocks, Google Chat's batchexecute).
   assert.deepEqual(JSON.parse(JSON.parse(await post(JSON.stringify([JSON.stringify({ t: `key: ${key}` })])))[0]), { t: secured });
   assert.equal(await post(`key: ${key}`), secured);
   assert.equal((await post(new URLSearchParams({ to: 'a b', text: `key: ${key}` }))).toString(), new URLSearchParams({ to: 'a b', text: secured }).toString());
-  assert.equal(new URLSearchParams(await post(new URLSearchParams({ to: 'a b', text: `key: ${key}` }).toString())).get('text'), secured);
+  assert.equal(new URLSearchParams(await post(new URLSearchParams({ to: 'a b', text: `key: ${key}` }).toString(), '/api/send', FORM)).get('text'), secured);
+  assert.equal(new URLSearchParams(await post(new URLSearchParams({ to: 'a b', text: `key: ${key}` }).toString())).get('text'), secured, 'a form without its type');
   const form = new FormData();
   form.append('text', `key: ${key}`);
   form.append('file', new File(['x'], 'x.txt'));
   assert.deepEqual([(await post(form)).get('text'), out.at(-1).get('file').name], [secured, 'x.txt']);
   // An HTML body: other line breaks, entities.
   const html = `<p>key: ${key.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '</p><p>')}</p>`;
-  assert.equal(await post(html), `<p>key: {SC:0001}</p>\nOne-time view of secrets: ${LINK}`);
+  assert.equal(await post(html), `<p>key: {SC:0001}</p>${footer()}`);
   // fetch(Request): the body is in the request, and the app's own copy stays usable.
   const request = new Request('https://app.chat.test/api/send', { method: 'POST', body: JSON.stringify({ text: `key: ${key}` }), headers: { 'content-type': 'application/json' } });
   await window.fetch(request);
-  assert.deepEqual(JSON.parse(out.at(-1)), { text: secured });
+  assert.deepEqual(await out.at(-1).json(), { text: secured });
   // XHR, WebSocket, beacon, worker.
   const xhr = new window.XMLHttpRequest();
   xhr.open('POST', '/api/send');
   xhr.send(`key: ${key}`);
-  new window.WebSocket('wss://ws.chat.test/').send(`key: ${key}`);
+  new window.WebSocket('wss://ws.app.chat.test/').send(`key: ${key}`);
   window.navigator.sendBeacon('/api/send', `key: ${key}`);
   assert.deepEqual(out.slice(-3), [secured, secured, secured]);
   const message = { peer: 7, parts: [`key: ${key}`], bytes: new Uint8Array(2) };
@@ -76,40 +89,115 @@ test('fallback: the secret is found however the app writes its message', async (
 });
 
 test('fallback: only the text with the secret changes, the rest of a request keeps its bytes', async () => {
-  const { post } = page('4821', '482193');
-  const footer = `\\nOne-time view of secrets: ${LINK}`;
+  const { post, window, out, arm } = page();
+  arm(['4821', '482193'], { text: 'PIN: 4821 or 482193' });
   assert.equal(await post('{"id": 1234567890123456789, "pin":4821,"order":"4821", "text":"PIN: 4821 or 482193, not 148213"}'),
-    `{"id": 1234567890123456789, "pin":4821,"order":"4821", "text":"PIN: {SC:0001} or {SC:0002}, not 148213${footer}"}`);
-  assert.equal(await post('a=%7e&order=4821&text=PIN%3a+4821'), `a=%7e&order=4821&text=${encodeURIComponent(`PIN: {SC:0001}\nOne-time view of secrets: ${LINK}`).replace(/%20/g, '+')}`);
-  for (const same of ['{"a": "b\\u0020c"}', 'a=%7e&b', 'plain', '']) assert.equal(await post(same), same);
+    `{"id": 1234567890123456789, "pin":4821,"order":"4821", "text":"PIN: {SC:0001} or {SC:0002}, not 148213${footer().replace('\n', '\\n')}"}`);
+  assert.equal(await post('a=%7e&order=4821&text=PIN%3a+4821', '/api/send', FORM),
+    `a=%7e&order=4821&text=${encodeURIComponent(`PIN: {SC:0001}${footer()}`).replace(/%20/g, '+')}`);
+  // A form in which nothing changes is not looked at as text once more.
+  assert.equal(await post('order=4821', '/api/send', FORM), 'order=4821');
+  const xhr = new window.XMLHttpRequest();
+  xhr.open('POST', '/api/send');
+  xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
+  xhr.send('order=4821');
+  assert.equal(out.at(-1), 'order=4821');
+  // Dates, ids and paths are no codes.
+  for (const same of ['{"a": "b\\u0020c"}', 'a=%7e&b', 'plain', '', '{"at":"4821-12-24T10:00:00Z","id":"ab-4821","v":"1.4821","url":"/2026/4821/x"}']) {
+    assert.equal(await post(same), same);
+  }
   const params = new URLSearchParams({ order: '4821' });
   assert.equal(await post(params), params, 'an untouched body is passed on as it is');
 });
 
+test('fallback: a KEY=value message stays readable; the names in the app\'s own JSON are not text', async () => {
+  const { post } = page(['Kx9-mQ2vLp7zT']);
+  assert.deepEqual(JSON.parse(await post('{"content":"DB_PASSWORD=Kx9-mQ2vLp7zT"}')), { content: `DB_PASSWORD={SC:0001}${footer()}` });
+  const form = new FormData();
+  form.append('text', 'DB_PASSWORD=Kx9-mQ2vLp7zT');
+  assert.equal((await post(form)).get('text'), `DB_PASSWORD={SC:0001}${footer()}`);
+  const selected = page();
+  selected.arm(['message'], { chosen: true, text: 'the message' });
+  assert.equal(await selected.post('{"message" : "ok", "to":"message"}'), `{"message" : "ok", "to":"{SC:0001}${footer().replace('\n', '\\n')}"}`);
+});
+
+test('fallback: a selected number counts on its own only, a code with a dash before it still counts', async () => {
+  const selected = page();
+  selected.arm(['4821'], { chosen: true, text: 'order 4821' });
+  assert.match(await selected.post('4821'), /^\{SC:0001\}\n/, 'the user selected that very text');
+  for (const same of ['order 48210', '{"id":"x-4821"}']) assert.equal(await selected.post(same), same);
+  const dash = page();
+  dash.arm(['4821'], { text: 'PIN-4821 please' });
+  assert.equal(await dash.post('PIN-4821 please'), `PIN-{SC:0001} please${footer()}`);
+  const part = page();
+  part.arm(['821'], { chosen: true, text: 'order 48210' });
+  assert.equal(await part.post('order 48210'), `order 4{SC:0001}0${footer()}`, 'the user marked a part of a number');
+});
+
 test('fallback: the link goes to the site itself only, once, also next to an older one', async () => {
-  const { post, window, out } = page('Kx9-mQ2vLp7zT');
+  const { post, window, out } = page(['Kx9-mQ2vLp7zT']);
   const text = 'password: Kx9-mQ2vLp7zT';
-  assert.equal(await post(text, 'https://metrics.example/collect'), 'password: {SC:0001}', 'another site must not get the link');
+  for (const other of ['https://metrics.example/collect', 'https://api.chat.test/send', 'https://notapp.chat.test/']) {
+    assert.equal(await post(text, other), 'password: {SC:0001}', `${other} must not get the link`);
+  }
   new window.WebSocket('wss://log.example/').send(text);
   assert.equal(out.at(-1), 'password: {SC:0001}');
-  assert.ok((await post(text, 'https://api.chat.test/send')).endsWith(LINK));
+  assert.ok((await post(text, 'https://api.app.chat.test/send')).endsWith(LINK));
   assert.equal(await post('password: {SC:0001}'), 'password: {SC:0001}', 'text the editor secured itself needs nothing');
   assert.equal((await post(`${text}\nOne-time view of secrets: ${LINK}`)).split(LINK).length, 2);
   const older = `One-time view of secrets: https://notes.example/?p=${'C'.repeat(22)}#${'D'.repeat(43)}`;
-  assert.equal(await post(`${older}\n${text}`), `${older}\npassword: {SC:0001}\nOne-time view of secrets: ${LINK}`);
+  assert.equal(await post(`${older}\n${text}`), `${older}\npassword: {SC:0001}${footer()}`);
+  // Two organisations under co.uk are two sites; the hosts of an app we know are one.
+  assert.equal(await page(['Kx9-mQ2vLp7zT'], { host: 'chat.co.uk' }).post(text, 'https://other.co.uk/'), 'password: {SC:0001}');
+  assert.ok((await page(['Kx9-mQ2vLp7zT'], { host: 'app.slack.com' }).post(text, 'https://edgeapi.slack.com/')).endsWith(LINK));
 });
 
-test('fallback: stays on for the send after a draft save, takes a second message, and goes off', async () => {
-  const { post, arm, off } = page('Kx9-mQ2vLp7zT');
+test('fallback: stays on for the send after a draft save, takes a second message, the newest decision counts', async () => {
+  const { post, arm } = page(['Kx9-mQ2vLp7zT']);
   await post('draft Kx9-mQ2vLp7zT');
+  arm(['S3cr3tPa55w0rd'], { url: LINK2 });
+  assert.equal(await post('a Kx9-mQ2vLp7zT'), `a {SC:0001}${footer()}`);
+  assert.equal(await post('b S3cr3tPa55w0rd'), `b {SC:0001}${footer(LINK2)}`);
+  arm(['Kx9-mQ2vLp7zT', 'Tr0ub4dor&3x'], { url: LINK2 });
+  assert.equal(await post('Kx9-mQ2vLp7zT Tr0ub4dor&3x'), `{SC:0001} {SC:0002}${footer(LINK2)}`, 'the link of an earlier message');
+  arm([], { text: 'c Kx9-mQ2vLp7zT', kept: ['Kx9-mQ2vLp7zT'], url: '' }); // the user sends as typed
+  assert.equal(await post('c Kx9-mQ2vLp7zT Tr0ub4dor&3x'), `c Kx9-mQ2vLp7zT {SC:0002}${footer(LINK2)}`);
+});
+
+test('fallback: a longer value the user leaves as it is keeps the shorter one inside it', async () => {
+  const { post, arm } = page();
+  arm(['Kx9-mQ2vLp7zT'], { text: 'old Kx9-mQ2vLp7zT, new Kx9-mQ2vLp7zTX9', kept: ['Kx9-mQ2vLp7zTX9'] });
+  assert.equal(await post('old Kx9-mQ2vLp7zT, new Kx9-mQ2vLp7zTX9'), `old {SC:0001}, new Kx9-mQ2vLp7zTX9${footer()}`);
+});
+
+test('fallback: ends by itself, is renewed while the placeholder is in the composer, and is bounded', async () => {
+  const field = { isConnected: true, text: 'password: {SC:0001}' };
+  const { post, arm, renew, armed } = page([], { ms: 60 });
+  arm(['Kx9-mQ2vLp7zT'], { fields: [field] });
   arm(['S3cr3tPa55w0rd']);
-  assert.match(await post('a Kx9-mQ2vLp7zT'), /^a \{SC:0001\}\n/);
-  assert.match(await post('b S3cr3tPa55w0rd'), /^b \{SC:0001\}\n/);
-  off(); // the replacement failed, or the user sends as typed
-  assert.equal(await post('b S3cr3tPa55w0rd'), 'b S3cr3tPa55w0rd');
-  const selected = page();
-  selected.arm(['4821'], { chosen: true });
-  assert.match(await selected.post('4821'), /^\{SC:0001\}\n/, 'the user selected that very text');
+  await new Promise(r => setTimeout(r, 90));
+  assert.equal(await post('Kx9-mQ2vLp7zT'), 'Kx9-mQ2vLp7zT');
+  renew(); // the user's next press
+  assert.deepEqual(armed.at(-1).map(i => i.value), ['Kx9-mQ2vLp7zT']);
+  assert.match(await post('Kx9-mQ2vLp7zT'), /^\{SC:0001\}\n/, 'an app that kept the old text sends it now');
+  field.text = '';
+  await new Promise(r => setTimeout(r, 90));
+  renew();
+  assert.deepEqual(armed.at(-1), [], 'nothing is kept for ever');
+  for (let i = 0; i < 25; i++) arm([`S3cr3tPa55w0rd${i}`]);
+  assert.ok(armed.at(-1).length <= 20);
+});
+
+test('fallback: a request whose body is still being written, or is huge, does not wait for it', async () => {
+  const { window, out } = page(['Kx9-mQ2vLp7zT']);
+  const headers = { 'content-type': 'text/plain' };
+  const open = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('first line\n')); } });
+  const started = Date.now();
+  await window.fetch(new Request('https://app.chat.test/api/log', { method: 'POST', body: open, duplex: 'half', headers }));
+  assert.ok(Date.now() - started < 3000 && out.at(-1) instanceof Request);
+  const huge = new Request('https://app.chat.test/api/log', { method: 'POST', body: 'x'.repeat(6_000_000), headers });
+  await window.fetch(huge);
+  assert.equal(out.at(-1), huge);
 });
 
 test('send labels: the interface languages of the apps, in both scripts alike', () => {

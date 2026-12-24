@@ -593,6 +593,24 @@ async function withSettings(values, restore, act) {
   try { await act(); } finally { await sw.evaluate(v => chrome.storage.sync.set(v), restore); }
 }
 
+// A page of the test's own on chat.corp.test, every editor of it guarded; post(text) is how it sends.
+async function customPage(path, body, act) {
+  const url = `https://chat.corp.test${path}`;
+  const rule = { id: 'own', label: 'own', enabled: true, pattern: '*://chat.corp.test/**', inputType: 'div', inputSelector: '' };
+  await withSettings({ customRules: [rule] }, { customRules: CUSTOM_RULES }, async () => {
+    const page = await context.newPage();
+    try {
+      await page.route(url, route => route.fulfill({ contentType: 'text/html', body: `<!doctype html><meta charset="utf-8">
+        <script>const post = text => fetch('/api/x', { method: 'POST', body: text });</script>${body}` }));
+      await page.goto(url);
+      await page.waitForTimeout(400);
+      await act(page);
+    } finally {
+      await page.close();
+    }
+  });
+}
+
 for (const prefix of ['Gmail compose, Send', 'Outlook on the web /owa/', 'Proton Mail composer', 'Custom: webmail compose']) {
   const svc = service(prefix);
   const host = new URL(svc.url).host;
@@ -671,6 +689,234 @@ e2e('Custom: webmail compose: what the user leaves unticked is sent as typed, wi
     const all = plainBody(await secureAndWait(page, before, 'webmail.snappy.test'));
     assert.ok(all.includes(`db password: ${SECRETS.dbPassword}`) && !all.includes(SECRETS.password), all);
     assert.equal(await guardShadow(page), false);
+  } finally {
+    await page.close();
+  }
+});
+
+const TWO_FIELDS = `<form id="f"><input name="title" aria-label="Title">
+    <div><textarea name="message"></textarea><button aria-label="Send">Send</button></div></form>
+  <script>f.onsubmit = e => { e.preventDefault(); post(f.title.value + '|' + f.message.value); };
+    f.message.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); f.requestSubmit(); } };</script>`;
+
+e2e('Custom: a form sends all its fields: those outside the block with the message are checked too', async () => {
+  await customPage('/form', TWO_FIELDS, async page => {
+    const [title, text] = [`password: ${SECRETS.password}`, `db password: ${SECRETS.dbPassword}`];
+    const fill = async () => { await page.locator('[name=title]').fill(title); await page.locator('[name=message]').fill(text); };
+    // The Send button.
+    await fill();
+    let before = sent.length;
+    await page.click('button');
+    await page.locator('#secureBtn').waitFor({ timeout: 5000 });
+    assert.equal(await dialogItems(page).count(), 2);
+    assert.match(assertNoRawSecrets('button', await secureAndWait(page, before, 'chat.corp.test')), /^password: \{SC:000\d\}\|db password: \{SC:000\d\}\nOne-time/);
+    // One of the two is to go as it is: no second question from the form's own submit event.
+    await fill();
+    before = sent.length;
+    await page.click('button');
+    await page.locator('#secnote-guard-host .secret-item', { hasText: 'Kx9' }).locator('input').click({ timeout: 5000 });
+    const all = plainBody(await secureAndWait(page, before, 'chat.corp.test'));
+    assert.ok(all.startsWith(`${title}|db password: {SC:0001}\n`), all);
+    assert.equal(await guardShadow(page), false);
+  });
+});
+
+e2e('Custom: an Enter the app turns into a submit of the whole form asks for the other fields as well', async () => {
+  await customPage('/form', TWO_FIELDS.replace('<button aria-label="Send">Send</button>', '<button>Go</button>'), async page => {
+    await page.locator('[name=title]').fill(`password: ${SECRETS.password}`);
+    await page.locator('[name=message]').fill(`db password: ${SECRETS.dbPassword}`);
+    const before = sent.length;
+    await page.locator('[name=message]').press('Enter');
+    await page.locator('#secureBtn').click({ timeout: 5000 });
+    await page.locator('#secnote-guard-host .secret-item', { hasText: 'Kx9' }).waitFor({ timeout: 10000 });
+    assert.equal(sentSince(before, 'chat.corp.test').length, 0, 'the title was sent unseen');
+    assert.match(assertNoRawSecrets('title', await secureAndWait(page, before, 'chat.corp.test')), /^password: \{SC:000\d\}/);
+  });
+});
+
+e2e('Gmail compose: Ctrl+Enter from the To field, from nowhere and in the dialog; a secret typed into To', async () => {
+  const svc = service('Gmail compose, Send');
+  const { page } = await openService(svc);
+  const secure = page.locator('#secureBtn');
+  const nothingSent = async (from, where) => {
+    await secure.waitFor({ timeout: 5000 });
+    await page.waitForTimeout(300);
+    assert.equal(sentSince(from, 'mail.google.com').length, 0, where);
+  };
+  try {
+    await typeMessage(page, svc, LINES.slice(0, 2));
+    let before = sent.length;
+    await typeInto(page, '[aria-label="To recipients"]', 'ops@corp.example');
+    await page.keyboard.press('Control+Enter');
+    await nothingSent(before, 'sent from To without a question');
+    await secure.focus();
+    await page.keyboard.press('Control+Enter');
+    await nothingSent(before, 'sent from under the dialog');
+    await page.locator('#cancelBtn').click();
+    await page.evaluate(() => document.activeElement.blur());
+    await page.keyboard.press('Control+Enter');
+    await nothingSent(before, 'sent with the focus in no field');
+    await page.locator('#cancelBtn').click();
+
+    // A password pasted into the wrong field.
+    await page.locator('[aria-label="To recipients"]').fill(`password: ${SECRETS.dbPassword}`);
+    await page.locator(svc.send).click();
+    await nothingSent(before, 'the To field was not checked');
+    assert.equal(await dialogItems(page).count(), 2);
+    assertNoRawSecrets('To', await secureAndWait(page, before, 'mail.google.com'));
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('Telegram Web A: Enter in the caption sends the caption, not the message behind it', async () => {
+  const svc = service('Telegram Web A: attachment caption');
+  const { page } = await openService(svc);
+  try {
+    await typeInto(page, '#editable-message-text', 'not ready yet');
+    await typeMessage(page, svc, [`password: ${SECRETS.password}`]);
+    const before = sent.length;
+    await page.keyboard.press('Enter');
+    const all = assertNoRawSecrets('caption', await secureAndWait(page, before, 'web.telegram.org'));
+    assert.match(all, /password: \{SC:0001\}/);
+    assert.ok(!all.includes('not ready yet'), all);
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('Custom: two mails with their bodies in frames: Enter sends the one it was pressed in', async () => {
+  const svc = service('Custom: composer inside a same-origin iframe');
+  const page = await context.newPage();
+  const mail = n => `<div class="composer" id="mail${n}"><iframe src="/frame"></iframe><button aria-label="Send">Send</button></div>`;
+  try {
+    await page.route('https://mail.frame.test/two', route => route.fulfill({ contentType: 'text/html', body: `<!doctype html><meta charset="utf-8">${mail(1)}${mail(2)}
+      <script>for (const box of document.querySelectorAll('.composer')) box.querySelector('button').onclick = () =>
+        fetch('/api/drafts/send', { method: 'POST', body: box.id + ': ' + box.querySelector('iframe').contentDocument.getElementById('body').innerText });</script>` }));
+    await page.goto('https://mail.frame.test/two');
+    await page.waitForTimeout(500);
+    await page.frameLocator('#mail1 iframe').locator('#body').click();
+    await page.keyboard.type('half written', { delay: 0 });
+    await page.frameLocator('#mail2 iframe').locator('#body').click();
+    await page.keyboard.type(`password: ${SECRETS.password}`, { delay: 0 });
+    const before = sent.length;
+    await page.keyboard.press('Control+Enter');
+    const all = assertNoRawSecrets('frames', await secureAndWait(page, before, new URL(svc.url).host));
+    assert.match(all, /^mail2: password: \{SC:0001\}\n/);
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('Custom: a chat without a Send button: the key is pressed again, not "Send feedback"', async () => {
+  await customPage('/icons', `<div id="app"><div class="chat"><div id="msg" contenteditable="true"></div><button><svg width="16" height="16"></svg></button></div>
+      <div><button aria-label="Send feedback" onclick="window.__feedback = 1">Send feedback</button></div></div>
+    <script>msg.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); post(msg.innerText); msg.textContent = ''; } };</script>`, async page => {
+    await typeInto(page, '#msg', `password: ${SECRETS.password}`);
+    const before = sent.length;
+    await page.keyboard.press('Enter');
+    assert.match(assertNoRawSecrets('icons', await secureAndWait(page, before, 'chat.corp.test')), LINK_RE);
+    assert.equal(await page.evaluate(() => window.__feedback), undefined);
+  });
+});
+
+e2e('Slack: with "Enter starts a new line", replacing without asking does not send', async () => {
+  const slack = service('Slack (');
+  const svc = { ...slack, url: `${slack.url}?enterNewline` };
+  await withSettings({ autoReplace: true }, { autoReplace: false }, async () => {
+    const { page } = await openService(svc);
+    try {
+      await typeMessage(page, svc, LINES.slice(0, 2));
+      const before = sent.length;
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(sel => document.querySelector(sel).innerText.includes('{SC:0001}'), svc.editor, { timeout: 20000 });
+      await page.waitForTimeout(1000);
+      assert.equal(sentSince(before, 'app.slack.com').length, 0, 'a new line sent the message');
+      await page.keyboard.press('Control+Enter');
+      assert.match(assertNoRawSecrets('slack', await waitForSent(before, 'app.slack.com', 5000)), LINK_RE);
+    } finally {
+      await page.close();
+    }
+  });
+});
+
+// Apps that cut a long text, or empty their field, once the replacement is in it.
+for (const [what, breaks] of [['cuts the text', el => { if (el.value.length > 60) el.value = el.value.slice(0, 60); }],
+  ['empties itself a moment later', el => { if (el.value.includes('{SC:')) setTimeout(() => { el.value = ''; }, 30); }]]) {
+  e2e(`Custom: a field that ${what}: nothing is sent, the user's text is back`, async () => {
+    const svc = service('Custom: Mattermost');
+    const { page } = await openService(svc);
+    try {
+      await typeMessage(page, svc, LINES.slice(1, 2));
+      await page.locator(svc.editor).evaluate((el, fn) => el.addEventListener('input', () => (0, eval)(`(${fn})`)(el)), String(breaks));
+      const before = sent.length;
+      await triggerSend(page, svc);
+      await page.locator('#secureBtn').click({ timeout: 5000 });
+      await page.locator('#errorBox.visible').waitFor({ timeout: 20000 });
+      assert.match(await page.locator('#errorBox').textContent(), /did not keep the whole text/);
+      assert.equal(await page.locator(svc.editor).inputValue(), LINES[1]);
+      assert.equal(sentSince(before, 'chat.corp.test').length, 0);
+    } finally {
+      await page.close();
+    }
+  });
+}
+
+e2e('Gmail compose: when the Subject does not take its placeholder, the body is as it was, bold text too', async () => {
+  const svc = service('Gmail compose, Send');
+  const { page } = await openService(svc);
+  try {
+    await page.locator(svc.editor).click();
+    await page.keyboard.press('Control+b');
+    await page.keyboard.type('Deploy', { delay: 0 });
+    await page.keyboard.press('Control+b');
+    await page.keyboard.type(` password: ${SECRETS.password}`, { delay: 0 });
+    const subject = page.locator('[name=subjectbox]');
+    await subject.fill(`db password: ${SECRETS.dbPassword}`);
+    await subject.evaluate(el => el.addEventListener('input', () => { if (el.value.includes('{SC:')) el.value = ''; }));
+    const html = await page.locator(svc.editor).innerHTML();
+    const before = sent.length;
+    await triggerSend(page, svc);
+    await page.locator('#secureBtn').click({ timeout: 5000 });
+    await page.locator('#errorBox.visible').waitFor({ timeout: 20000 });
+    assert.equal(await page.locator(svc.editor).innerHTML(), html);
+    assert.equal(await subject.inputValue(), `db password: ${SECRETS.dbPassword}`);
+    assert.equal(sentSince(before, 'mail.google.com').length, 0);
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('Gmail compose: a short code does not take the addresses with that number away', async () => {
+  const svc = service('Gmail compose, Send');
+  const { page } = await openService(svc);
+  try {
+    await page.evaluate(sel => {
+      const quote = document.createElement('blockquote');
+      quote.append(Object.assign(document.createElement('a'), { href: 'https://news.example/2026/12/x', textContent: 'the news' }));
+      document.querySelector(sel).replaceChildren('PIN: 2026', quote);
+    }, svc.editor);
+    await fillFields(page, svc);
+    const before = sent.length;
+    await triggerSend(page, svc);
+    const all = plainBody(await secureAndWait(page, before, 'mail.google.com'));
+    assert.match(all, /PIN: \{SC:0001\}/);
+    assert.ok(all.includes('https://news.example/2026/12/x'), all);
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('Custom: a longer password left unticked keeps the shorter one inside it', async () => {
+  const svc = service('Custom: Mattermost');
+  const { page } = await openService(svc);
+  try {
+    await typeMessage(page, svc, [`password: ${SECRETS.password}`, `new password: ${SECRETS.password}8q`]);
+    const before = sent.length;
+    await triggerSend(page, svc);
+    await dialogItems(page).nth(1).locator('input').click({ timeout: 5000 });
+    const { message } = JSON.parse((await secureAndWait(page, before, 'chat.corp.test'))[0].body);
+    assert.ok(message.startsWith(`password: {SC:0001}\nnew password: ${SECRETS.password}8q\n`), message);
   } finally {
     await page.close();
   }
@@ -793,7 +1039,8 @@ e2e('Custom: text typed while the link is made is secured but not sent', async (
   }
 });
 
-e2e('Custom: a secret changed while the link is made stops the send', async () => {
+for (const [how, keys, changed] of [['changed', ['Backspace', 'X', '9'], `${SECRETS.password.slice(0, -1)}X9`], ['typed on', ['X', '9'], `${SECRETS.password}X9`]])
+e2e(`Custom: a secret ${how} while the link is made stops the send`, async () => {
   const svc = service('Custom: Mattermost');
   const { page } = await openService(svc);
   try {
@@ -804,14 +1051,16 @@ e2e('Custom: a secret changed while the link is made stops the send', async () =
       await page.locator('#secureBtn').click({ timeout: 5000 });
       await page.locator(svc.editor).focus();
       await page.keyboard.press('End');
-      await page.keyboard.press('Backspace');
-      await page.keyboard.type('X9', { delay: 0 });
+      for (const key of keys) await page.keyboard.press(key);
       await page.locator('#errorBox.visible').waitFor({ timeout: 20000 });
       assert.match(await page.locator('#errorBox').textContent(), /changed/);
-      assert.equal(await page.locator(svc.editor).inputValue(), `password: ${SECRETS.password.slice(0, -1)}X9`, 'nothing may be replaced');
+      assert.equal(await page.locator(svc.editor).inputValue(), `password: ${changed}`, 'nothing may be replaced');
       assert.equal(sentSince(before, 'chat.corp.test').length, 0);
-      // The dialog now offers what is in the text.
-      assert.match(assertNoRawSecrets('changed', await secureAndWait(page, before, 'chat.corp.test')), LINK_RE);
+      // The dialog now offers what is in the text: secured, or as it is, without a word of "Secured".
+      if (how === 'changed') { assert.match(assertNoRawSecrets('changed', await secureAndWait(page, before, 'chat.corp.test')), LINK_RE); return; }
+      await page.locator('#sendAsIsBtn').click();
+      assert.equal(JSON.parse((await waitForSent(before, 'chat.corp.test', 5000))[0]?.body ?? '{}').message, `password: ${changed}`);
+      assert.doesNotMatch(await hintText(page) ?? '', /^Secured/);
     });
   } finally {
     await page.close();
@@ -930,7 +1179,7 @@ e2e('Discord: the app\'s own drafts are left alone', async () => {
     // The model kept the raw text, so the network fallback is what protects this send.
     const before = sent.length;
     await page.evaluate(d => window.dispatchEvent(new CustomEvent('secnote-fallback', { detail: d })),
-      JSON.stringify({ pattern: '(' + SECRETS.password + ')', placeholders: ['{SC:0001}'], url: 'https://notes.example/?p=x#y' }));
+      JSON.stringify([{ strict: SECRETS.password, placeholder: '{SC:0001}', url: 'https://notes.example/?p=x#y', until: Date.now() + 30_000 }]));
     await page.evaluate(t => fetch('/api/v9/channels/2000/messages', { method: 'POST', body: JSON.stringify({ content: t }) }), LINES[1]);
     assertNoRawSecrets('discord', await waitForSent(before, 'discord.com', 5000));
     await page.waitForTimeout(700);
@@ -1120,6 +1369,30 @@ e2e('security: text that cannot be checked is held, not sent', async () => {
   }
 });
 
+e2e('security: when the detector fails, every field is asked for, never replaced unasked, and secured once', async () => {
+  const svc = service('Custom: webmail compose');
+  await withSettings({ autoReplace: true }, { autoReplace: false }, async () => {
+    const { page } = await openService(svc);
+    try {
+      await sw.evaluate(async () => {
+        const [tab] = await chrome.tabs.query({ url: 'https://webmail.snappy.test/*' });
+        await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => { SecNoteSecretDetector.findSecrets = () => { throw new Error('boom'); }; } });
+      });
+      await typeMessage(page, svc, ['the text of the mail']);
+      await typeInto(page, '[name=subject]', 'its subject');
+      const before = sent.length;
+      await triggerSend(page, svc);
+      await page.locator('#secureBtn').waitFor({ timeout: 5000 });
+      assert.equal(await dialogItems(page).count(), 2);
+      const all = plainBody(await secureAndWait(page, before, 'webmail.snappy.test'));
+      assert.ok(!all.includes('the text') && !all.includes('its subject') && LINK_RE.test(all), all);
+      assert.equal(await guardShadow(page), false, 'the placeholder was asked for');
+    } finally {
+      await page.close();
+    }
+  });
+});
+
 e2e('security: CWE-352 "Replace secrets without asking" works for the user\'s own send only', async () => {
   const owa = service('Outlook on the web /owa/');
   const host = new URL(owa.url).host;
@@ -1133,6 +1406,21 @@ e2e('security: CWE-352 "Replace secrets without asking" works for the user\'s ow
       assert.ok(await guardShadow(page), 'a made-up key must ask');
       assert.ok((await page.locator(owa.editor).innerText()).includes(SECRETS.password), 'a made-up key made a note');
       await page.locator('#cancelBtn').click();
+      // One letter typed into a form is not a press on its Send.
+      await page.evaluate(text => {
+        const form = document.body.appendChild(document.createElement('form'));
+        form.append(Object.assign(document.createElement('textarea'), { id: 'bait', value: text }));
+        form.onsubmit = e => e.preventDefault();
+        form.onkeyup = () => form.requestSubmit();
+      }, LINES[1]);
+      await page.locator('#bait').focus();
+      await page.keyboard.press('a');
+      await page.waitForTimeout(2500);
+      assert.ok(await guardShadow(page), 'a submit the user did not ask for must ask');
+      assert.ok((await page.locator('#bait').inputValue()).includes(SECRETS.password), 'a page made itself a note');
+      await page.locator('#cancelBtn').click();
+      await page.evaluate(() => document.querySelector('#bait').form.remove());
+      await page.locator(owa.editor).click();
 
       let before = sent.length;
       await withServer({ fail: '/api/v1/notes' }, async () => {
@@ -1548,6 +1836,42 @@ for (const svc of SERVICES.filter(s => !s.fallbackOnly && only({ name: `encrypt 
     assert.equal(await guardShadow(page), false);
     assert.equal(posted.length, 1);
     await assertChosenNote(PLAIN_HOST, posted[0]);
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('encrypt selection: an editor that keeps its own text: protected however late the send is', async () => {
+  const svc = SERVICES.find(s => s.fallbackOnly);
+  const { page } = await openService(svc);
+  try {
+    await typeMessage(page, svc, [CHOSEN_LINE]);
+    await selectChosen(page);
+    await encryptFromMenu(page, svc.editor);
+    await waitForSecured(page.locator(svc.editor), svc.name);
+    await page.waitForTimeout(31_000);
+    const before = sent.length;
+    await triggerSend(page, svc);
+    await assertChosenNote(svc.name, plainBody(await waitForSent(before, new URL(svc.url).host, 5000)));
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('encrypt selection: text typed on to the selection meanwhile is left alone', async () => {
+  const svc = service('Custom: Mattermost');
+  const { page } = await openService(svc);
+  try {
+    await typeMessage(page, svc, [CHOSEN_LINE]);
+    await selectChosen(page);
+    await withServer({ delay: 500 }, async () => {
+      const done = encryptFromMenu(page, svc.editor);
+      await page.waitForTimeout(300);
+      await page.keyboard.press('ArrowRight');
+      await page.keyboard.type('way', { delay: 0 });
+      await done;
+    });
+    assert.equal(await editorText(page.locator(svc.editor)), CHOSEN_LINE.replace(CHOSEN, `${CHOSEN}way`));
   } finally {
     await page.close();
   }

@@ -33,7 +33,8 @@ const SERVICES = [
           <button type="button" data-qa="texty_send_options_button" aria-disabled="true" aria-label="Schedule for later" aria-haspopup="menu">v</button></span></div></div></div>`,
     // The channel name lands in the composer's aria-label.
     script: `const input = document.querySelector('[data-qa=message_input]');
-      const ed = SMPEditors.quill(input, { onEnter: () => __send(ed.getText()) });
+      const enterNewline = location.search.includes('enterNewline');
+      const ed = SMPEditors.quill(input, { onEnter: () => (enterNewline ? ed.quill.insertText(ed.quill.getSelection().index, '\\n', 'user') : __send(ed.getText())) });
       Object.entries({ role: 'textbox', 'data-qa': 'texty_input', 'aria-label': 'Message #login-issues', 'aria-multiline': 'true' })
         .forEach(([k, v]) => ed.root.setAttribute(k, v));
       input.insertAdjacentHTML('beforeend', '<div class="ql-clipboard" contenteditable="true" tabindex="-1" aria-hidden="true"></div>');

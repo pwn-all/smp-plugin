@@ -530,7 +530,7 @@
     editor.dispatchEvent(new CustomEvent('secnote-guard-send-blocked', {
       bubbles: true,
       composed: true,
-      detail: { ctrlKey: !!event.ctrlKey, metaKey: !!event.metaKey }
+      detail: { click: event.type === 'click', ctrlKey: !!event.ctrlKey, metaKey: !!event.metaKey }
     }));
   }
 
@@ -652,41 +652,47 @@
 
   // Armed by bridge.js right before it replaces secrets in an editor, on any site this script runs on:
   // apps whose editor model ignores the replacement, or that send in the middle of it, still send
-  // placeholders. An entry stays for a while instead of ending with its first use: a draft save or a
-  // message to a worker can carry the same text before the real send.
-  const FALLBACK_MS = 30_000;
-  let armed = []; // { pattern, placeholders, url, chosen, until }
+  // placeholders. The list is all there is to replace, the longest value first, without a
+  // placeholder for what the user leaves as it is. A value stays for a while instead of ending with its
+  // first use: a draft save or a message to a worker can carry the same text before the real send.
+  let armed = []; // { placeholder, url, chosen, until }
+  let armedPattern = null;
+  let disarm = 0;
 
   window.addEventListener('secnote-fallback', event => {
-    const bundle = JSON.parse(event.detail);
-    if (!bundle) { armed = []; return; } // the replacement failed, or the user sends as typed
-    armed.push({ ...bundle, pattern: new RegExp(bundle.pattern, 'g'), until: Date.now() + FALLBACK_MS });
+    armed = JSON.parse(event.detail);
+    armedPattern = new RegExp(armed.map(item => `(${item.strict})`).join('|'), 'gu');
+    clearTimeout(disarm);
+    disarm = setTimeout(() => { armed = []; armedPattern = null; }, Math.max(0, ...armed.map(item => item.until - Date.now())));
   });
 
-  function armedNow() {
-    armed = armed.filter(entry => entry.until > Date.now());
-    return armed.length > 0;
-  }
+  const isArmed = () => armed.some(item => item.placeholder && item.until > Date.now());
 
   // The link opens the secret, so only the site the user wrote on gets it: a request to another one
-  // (analytics, a logger) that happens to hold the same text gets the bare placeholder.
-  // shortcut: the last two labels stand for the site, so two addresses under co.uk count as one;
-  // use the public suffix list if that ever matters.
+  // (analytics, a logger) that happens to hold the same text gets the bare placeholder. The site is
+  // this host and the hosts under it, and all of the domain for the apps we know.
+  const APP_DOMAINS = ['slack.com', 'discord.com', 'telegram.org', 'whatsapp.com', 'live.com', 'google.com', 'linkedin.com', 'proton.me'];
+  const isIn = (host, domain) => host === domain || host.endsWith(`.${domain}`);
   function isSameSite(url) {
-    const site = host => host.split('.').slice(-2).join('.');
-    try { return site(new URL(url, document.baseURI).hostname) === site(location.hostname); } catch { return false; }
+    try {
+      const { hostname } = new URL(url, document.baseURI);
+      return isIn(hostname, location.hostname) || APP_DOMAINS.some(domain => isIn(location.hostname, domain) && isIn(hostname, domain));
+    } catch { return false; }
   }
 
   function protectText(text, withLink) {
-    let out = text;
-    for (const { pattern, placeholders, url, chosen } of armed) {
+    const urls = new Set();
+    const now = Date.now();
+    let out = text.replace(armedPattern, (match, ...groups) => {
+      const { placeholder, url, chosen, until } = armed[groups.findIndex(g => g !== undefined)];
       // A field that is nothing but the number is an id or an amount, not the message with a PIN in
       // it (unless the user selected that very text).
-      const next = out.replace(pattern, (match, ...groups) =>
-        (!chosen && match === out && /^\d+$/.test(match) ? match : placeholders[groups.findIndex(g => g !== undefined)]));
-      if (next === out) continue;
-      out = !withLink || next.includes(url) ? next
-        : `${next.trimEnd()}\n${isDiscordHost() ? '**One-time view of secrets:**' : 'One-time view of secrets:'} ${url}`;
+      if (!placeholder || until <= now || (!chosen && match === text && /^\d+$/.test(match))) return match;
+      urls.add(url);
+      return placeholder;
+    });
+    for (const url of urls) {
+      if (withLink && !out.includes(url)) out = `${out.trimEnd()}\n${isDiscordHost() ? '**One-time view of secrets:**' : 'One-time view of secrets:'} ${url}`;
     }
     return out;
   }
@@ -697,25 +703,36 @@
     if (/^\s*[[{"]/.test(body)) {
       try {
         JSON.parse(body);
-        return body.replace(/"(?:[^"\\]+|\\.)*"/g, literal => {
+        return body.replace(/("(?:[^"\\]+|\\.)*")(\s*:)?/g, (all, literal, colon) => {
+          if (colon) return all; // a key
           const value = JSON.parse(literal);
           const next = protectBody(value, withLink); // JSON in a JSON string too (Slack, Google Chat)
           return next === value ? literal : JSON.stringify(next);
         });
       } catch {}
     }
-    if (/^[^\s=&]+=\S*$/.test(body)) {
-      const form = body.split('&').map(pair => {
-        const eq = pair.indexOf('=');
-        try {
-          const value = decodeURIComponent(pair.slice(eq + 1).replace(/\+/g, ' '));
-          const next = protectBody(value, withLink);
-          return next === value ? pair : `${pair.slice(0, eq + 1)}${encodeURIComponent(next).replace(/%20/g, '+')}`;
-        } catch { return pair; }
-      }).join('&');
-      if (form !== body) return form;
-    }
     return protectText(body, withLink);
+  }
+
+  // A form sent as a string, by its content type; without one, a string that can hardly be anything else.
+  function isForm(body, type) {
+    return type ? /urlencoded/i.test(type) : /^[^\s=&]+=[^\s&]*(?:&[^\s=&]+=[^\s&]*)+$/.test(body);
+  }
+
+  function protectForm(body, withLink) {
+    return body.split('&').map(pair => {
+      const eq = pair.indexOf('=');
+      try {
+        const value = decodeURIComponent(pair.slice(eq + 1).replace(/\+/g, ' '));
+        const next = protectBody(value, withLink);
+        return next === value ? pair : `${pair.slice(0, eq + 1)}${encodeURIComponent(next).replace(/%20/g, '+')}`;
+      } catch { return pair; }
+    }).join('&');
+  }
+
+  // The body of a request; `type` is its content type, if it was given one.
+  function protectPayload(body, withLink, type) {
+    return typeof body === 'string' && isForm(body, type) ? protectForm(body, withLink) : protectValue(body, withLink);
   }
 
   // Messages to workers and ports, and form bodies. Returns the value itself when nothing in it changed.
@@ -753,17 +770,40 @@
 
   // ─── Fetch + XHR interception ──────────────────────────────────────────────
 
+  // The text of a request's body; null for one that is large, or still being written after a second:
+  // a message is neither, and the request must not wait for its own end.
+  const MAX_BODY = 5_000_000;
+  async function textOf(request) {
+    const reader = request.clone().body.getReader();
+    const chunks = [];
+    let size = 0, late = false;
+    const timer = setTimeout(() => { late = true; reader.cancel().catch(() => {}); }, 1000);
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (late) return null;
+        if (done) return new Blob(chunks).text();
+        chunks.push(value);
+        size += value.length;
+        if (size > MAX_BODY) { reader.cancel().catch(() => {}); return null; }
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function protectRequest(input, init) {
     const url = input instanceof Request ? input.url : String(input);
     const withLink = isSameSite(url);
+    const type = (init?.headers ? new Headers(init.headers) : input instanceof Request ? input.headers : new Headers()).get('content-type');
     if (init?.body != null) {
-      const body = protectValue(init.body, withLink);
+      const body = protectPayload(init.body, withLink, type);
       return [input, body === init.body ? init : { ...init, body }];
     }
     // fetch(new Request(…, { body })): the body is readable from a copy only.
-    if (input instanceof Request && input.body && /text|json|urlencoded/.test(input.headers.get('content-type') || '')) {
-      const text = await input.clone().text();
-      const body = protectBody(text, withLink);
+    if (input instanceof Request && input.body && /text|json|urlencoded/.test(type || '')) {
+      const text = await textOf(input);
+      const body = text === null ? text : protectPayload(text, withLink, type);
       if (body !== text) return [new Request(input, { body }), init];
     }
     return [input, init];
@@ -771,7 +811,7 @@
 
   function makeFetchProxy(base) {
     return async function secnoteFetchProxy(input, init) {
-      if (armedNow()) {
+      if (isArmed()) {
         try { [input, init] = await protectRequest(input, init); } catch {} // a bad call: fetch reports it
       }
       return base.call(this, input, init);
@@ -786,29 +826,36 @@
     configurable: true,
   });
 
-  // XHR (used by Slack and some Discord paths) names its address in open().
+  // XHR (used by Slack and some Discord paths) names its address in open(), its type later.
   const xhrUrls = new WeakMap();
+  const xhrTypes = new WeakMap();
   const xhrOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function secnoteXhrOpen(...args) {
     xhrUrls.set(this, String(args[1]));
+    xhrTypes.delete(this);
     return xhrOpen.apply(this, args);
+  };
+  const xhrSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+  XMLHttpRequest.prototype.setRequestHeader = function secnoteXhrSetHeader(name, value) {
+    if (String(name).toLowerCase() === 'content-type') xhrTypes.set(this, String(value));
+    return xhrSetHeader.call(this, name, value);
   };
   const xhrSend = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.send = function secnoteXhrSend(body) {
-    return xhrSend.call(this, armedNow() ? protectValue(body, isSameSite(xhrUrls.get(this))) : body);
+    return xhrSend.call(this, isArmed() ? protectPayload(body, isSameSite(xhrUrls.get(this)), xhrTypes.get(this)) : body);
   };
 
   if (navigator.sendBeacon) {
     const beaconSend = navigator.sendBeacon.bind(navigator);
     navigator.sendBeacon = function secnoteSendBeacon(url, data) {
-      return beaconSend(url, armedNow() ? protectValue(data, isSameSite(url)) : data);
+      return beaconSend(url, isArmed() ? protectPayload(data, isSameSite(url)) : data);
     };
   }
 
   if (window.WebSocket?.prototype?.send) {
     const wsSend = WebSocket.prototype.send;
     WebSocket.prototype.send = function secnoteWebSocketSend(data) {
-      return wsSend.call(this, armedNow() ? protectValue(data, isSameSite(this.url)) : data);
+      return wsSend.call(this, isArmed() ? protectValue(data, isSameSite(this.url)) : data);
     };
   }
 
@@ -816,7 +863,7 @@
     if (!proto?.postMessage) return;
     const original = proto.postMessage;
     proto.postMessage = function secnotePostMessage(message, ...rest) {
-      return original.call(this, armedNow() ? protectValue(message, true) : message, ...rest);
+      return original.call(this, isArmed() ? protectValue(message, true) : message, ...rest);
     };
   }
 
