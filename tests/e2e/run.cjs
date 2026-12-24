@@ -783,6 +783,32 @@ e2e('Gmail compose: Ctrl+Enter from the To field, from nowhere and in the dialog
   }
 });
 
+for (const [prefix, isReply] of [['Gmail compose, Send', false], ['Gmail compose, Send', true], ['Outlook on the web /owa/', false],
+  ['Proton Mail composer', false], ['Custom: webmail compose', false]]) {
+  const svc = service(prefix);
+  const host = new URL(svc.url).host;
+  const [[to], [subject]] = svc.fields;
+  e2e(`${prefix}${isReply ? ', a reply without a Subject field' : ''}: a PIN is replaced in the text, not in the addresses of the recipients`, async () => {
+    const { page } = await openService(svc);
+    try {
+      const recipients = 'team4821@corp.example, anna.4821@corp.example';
+      if (isReply) await page.locator(subject).evaluate(el => { el.type = 'hidden'; });
+      await typeMessage(page, svc, ['PIN: 4821']);
+      await fillFields(page, { fields: isReply ? [[to, recipients]] : [[to, recipients], [subject, 'about 4821']] });
+      const before = sent.length;
+      await triggerSend(page, svc);
+      const all = plainBody(await secureAndWait(page, before, host));
+      assert.ok(all.includes(recipients), all);
+      assert.ok(!all.replace(recipients, '').includes('4821'), all);
+      assert.match(all, /PIN: \{SC:0001\}/);
+      if (!isReply) assert.match(all, /about \{SC:0001\}/);
+      assert.equal(all.split('One-time view').length, 2, 'the link belongs into the body only');
+    } finally {
+      await page.close();
+    }
+  });
+}
+
 e2e('Telegram Web A: Enter in the caption sends the caption, not the message behind it', async () => {
   const svc = service('Telegram Web A: attachment caption');
   const { page } = await openService(svc);
@@ -2228,24 +2254,31 @@ e2e('encrypt selection: while the link is made, a Send that has to wait shows wh
   }
 });
 
-e2e('encrypt selection: a name from the message is left as it is in the address field', async () => {
+e2e('encrypt selection: a name from the message is left as it is in the other fields of the mail', async () => {
   const svc = service('Gmail compose, Send');
-  const { page } = await openService(svc);
-  try {
-    await page.locator(svc.editor).click();
-    await page.keyboard.type('please ask Anna about it', { delay: 0 });
-    for (let i = 0; i < ' about it'.length; i++) await page.keyboard.press('ArrowLeft');
-    for (let i = 0; i < 'Anna'.length; i++) await page.keyboard.press('Shift+ArrowLeft');
-    await encryptFromMenu(page, svc.editor);
-    await waitForSecured(page.locator(svc.editor), svc.name);
-    await fillFields(page, { fields: [[svc.fields[0][0], 'Anna Schmidt <anna@corp.example>'], svc.fields[1]] });
-    const before = sent.length;
-    await triggerSend(page, svc);
-    const mail = new URLSearchParams((await waitForSent(before, 'mail.google.com', 5000))[0].body);
-    assert.equal(mail.get('to'), 'Anna Schmidt <anna@corp.example>');
-    assert.match(mail.get('body'), /please ask \{SC:0001\} about it/);
-  } finally {
-    await page.close();
+  const [[to], [subject]] = svc.fields;
+  // Whom the mail is for: filled in before, a part of another word, filled in after.
+  for (const [recipient, first] of [['Anna Schmidt <anna@corp.example>', true], ['joanna@corp.example', true], ['Anna Schmidt <anna@corp.example>', false]]) {
+    const name = recipient.startsWith('jo') ? 'anna' : 'Anna';
+    const { page } = await openService(svc);
+    const fill = () => fillFields(page, { fields: [[to, recipient], [subject, `${name} asks`]] });
+    try {
+      if (first) await fill();
+      await page.locator(svc.editor).click();
+      await page.keyboard.type(`please ask ${name} about it`, { delay: 0 });
+      for (let i = 0; i < ' about it'.length; i++) await page.keyboard.press('ArrowLeft');
+      for (let i = 0; i < name.length; i++) await page.keyboard.press('Shift+ArrowLeft');
+      await encryptFromMenu(page, svc.editor);
+      await waitForSecured(page.locator(svc.editor), recipient);
+      if (!first) await fill();
+      const before = sent.length;
+      await triggerSend(page, svc);
+      const mail = new URLSearchParams((await waitForSent(before, 'mail.google.com', 5000))[0].body);
+      assert.deepEqual([mail.get('to'), mail.get('subject')], [recipient, `${name} asks`]);
+      assert.match(mail.get('body'), /please ask \{SC:0001\} about it/);
+    } finally {
+      await page.close();
+    }
   }
 });
 

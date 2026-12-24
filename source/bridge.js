@@ -706,6 +706,7 @@ const checkedSendEvents = new WeakSet();
 //   button | keyEvent | form + submitter   how to send again; none of them: with the Send button
 //   menu                   the button opens a menu: { at } on a right-click, where it was
 //   scan                   "Scan tab": the user sends
+//   selection              "Encrypt selected text": only the field it stands in counts
 //   byUser                 a user's own press started it (needed to replace without asking)
 //   asked                  the user pressed Send in the dialog
 //   fields                 the composer's fields when they were last looked at
@@ -722,7 +723,7 @@ let lastOpId = 0;
 const CHECKED_IN_FRAME = { kept: null };
 
 function newOperation(parts) {
-  return { id: ++lastOpId, button: null, keyEvent: null, form: null, submitter: null, menu: null, scan: false, scopes: [], byUser: false, fields: [], kept: new Set(), ...parts };
+  return { id: ++lastOpId, button: null, keyEvent: null, form: null, submitter: null, menu: null, scan: false, selection: false, scopes: [], byUser: false, fields: [], kept: new Set(), ...parts };
 }
 
 // Our own footer line ("One-time view of secrets: <url>", bold on Discord) is blanked to the same
@@ -766,6 +767,16 @@ function recipientsIn(mail) {
     .filter(el => !passwordInputs.has(el) && !/search/i.test(`${el.type} ${el.getAttribute('role')} ${el.name}`));
 }
 
+// Whether a mail's field says whom it is for: what stands before the Subject; in a reply without one,
+// each single-line field.
+function isRecipient(field) {
+  const mail = mailComposer(field);
+  if (!mail || field.matches(SUBJECT_FIELD)) return false;
+  const subject = [...mail.querySelectorAll(SUBJECT_FIELD)].find(el => el.type !== 'hidden');
+  // The bare flag: a body in a frame is in another document, and has more flags than this one.
+  return subject ? field.compareDocumentPosition(subject) === Node.DOCUMENT_POSITION_FOLLOWING : !isMessageField(field);
+}
+
 // Everything that goes out with a field: what holds both it and the Send button, the message field
 // nearest to that button, the forms of both, the whole mail. None: the field is all there is.
 function composerScopes(editor, button) {
@@ -787,6 +798,7 @@ const isMessageField = el => el.tagName !== 'INPUT';
 
 // Everything the held send would send. Looked up again each time: apps render their fields anew.
 function composerFindings(op) {
+  if (op.selection) return getEditorSecrets(op.editor);
   const mail = mailComposer(op.editor);
   const fields = [...new Set([...op.scopes.filter(s => s.isConnected).flatMap(editorsIn), ...(mail ? recipientsIn(mail) : [])])];
   if (!fields.includes(op.editor)) fields.push(op.editor); // in a shadow root
@@ -1410,7 +1422,7 @@ function armFallback(added = null) {
     for (const item of list) {
       if (items.has(item.value)) continue;
       const strict = item.chosen && ORDINARY.test(item.value)
-        ? inContext(item, [text, ...fields.map(f => getEditorText(f).replace(OWN_LINE, ''))]) : item.strict;
+        ? inContext(item, [text, ...fields.map(f => getEditorText(f).replace(OWN_LINE, ''))]) : outsideAddress(item, text);
       items.set(item.value, { ...item, strict, url, until });
     }
   }
@@ -1470,6 +1482,15 @@ function inContext({ source, placeholder }, texts) {
   return found.size && found.size <= 200 ? `(?=${source})(?:${[...found].join('|')})` : source;
 }
 
+// In a request a value can also be a part of somebody's mail address ("anna.4821@…" next to "PIN: 4821").
+// There it stays, unless the message has it in one itself or it follows a colon: "app:<password>@db.example".
+function outsideAddress({ value, strict }, text) {
+  if (!/^\S{1,64}$/.test(value)) return strict;
+  const outside = `(?:(?<=:)|(?<!@[\\p{L}\\p{N}.-]{0,99})(?!${strict}[\\p{L}\\p{N}._%+-]{0,64}@[\\p{L}\\p{N}-]+\\.\\p{L}))${strict}`;
+  const count = source => [...text.matchAll(new RegExp(source, 'gu'))].length;
+  return count(outside) === count(strict) ? outside : strict;
+}
+
 // What to look for in the message `text`: `source` in the composer, `strict` in all the rest.
 // Whitespace matches any whitespace (a PEM block has other line breaks in a mail body than in a
 // textarea) and the tags between two lines of HTML.
@@ -1496,11 +1517,12 @@ function patternOf(items, key = 'source') {
 
 // Numbers the secrets after any {SC:NNNN} already in the message (an earlier secured part keeps its
 // own link and numbers). Returns the note's text and what replaces the values. What the user leaves
-// as it is is matched too, without a placeholder: a shorter secret is not cut out of it.
-function buildBundle(secrets, text, kept = []) {
+// as it is is matched too, without a placeholder: a shorter secret is not cut out of it. `changing`:
+// the text without the recipients, in which every copy is replaced.
+function buildBundle(secrets, text, kept = [], changing = text) {
   let counter = Math.max(0, ...[...text.matchAll(/\{SC:(\d{4})\}/g)].map(m => Number(m[1])));
   const numbered = secrets.map(s => ({ ...s, placeholder: `{SC:${String(++counter).padStart(4, '0')}}` }));
-  const items = [...numbered, ...[...kept].map(value => ({ value }))].map(s => patternItem(s, text));
+  const items = [...numbered, ...[...kept].map(value => ({ value }))].map(s => patternItem(s, changing));
   if (items.slice(0, secrets.length).includes(null)) throw new Error('This text is too long to be secured in one piece. Send it as a file, or shorten it.');
   const sorted = items.filter(Boolean).sort(longestFirst);
   return {
@@ -1508,7 +1530,7 @@ function buildBundle(secrets, text, kept = []) {
     items: sorted,
     pattern: patternOf(sorted),
     url: '',
-    text,
+    text: changing,
     fields: [],
   };
 }
@@ -1539,6 +1561,14 @@ function selectEditorContents(editor) {
   selection.removeAllRanges();
   selection.addRange(range);
   return true;
+}
+
+// What is to be replaced in a field. In a mail's To only what was found in it itself or selected there:
+// "team4821@…" is no copy of the PIN 4821 in the body.
+function bundleFor(field, bundle) {
+  if (!isRecipient(field)) return bundle;
+  const own = new Set(getEditorSecrets(field).map(s => s.value));
+  return { ...bundle, items: bundle.items.map(i => (i.chosen || own.has(i.value) ? i : { ...i, placeholder: null })) };
 }
 
 function hasUnprotectedSecrets(editor, bundle) {
@@ -1991,7 +2021,7 @@ async function restoreDraft({ field, text, nodes }) {
 async function secureFindings(op, secrets, onReplace = () => {}) {
   op.secured = op.edited = false;
   const draft = textOf(op.fields);
-  const bundle = buildBundle(secrets, draft, op.kept);
+  const bundle = buildBundle(secrets, draft, op.kept, textOf(op.fields.filter(f => op.selection || !isRecipient(f) || getEditorSecrets(f).length)));
   let resp;
   try { resp = await safeSend({ action: 'secureText', text: bundle.noteText, ttl: op.ttl, opId: op.id }); }
   catch { throw new Error('Extension was reloaded — please refresh this page.'); }
@@ -2016,7 +2046,7 @@ async function secureFindings(op, secrets, onReplace = () => {}) {
   }
 
   onReplace();
-  const targets = op.fields.filter(f => hasUnprotectedSecrets(f, bundle));
+  const targets = op.fields.filter(f => hasUnprotectedSecrets(f, bundleFor(f, bundle)));
   // The link goes next to the placeholders, but not into a Subject line when the body gets it.
   const long = targets.filter(isMessageField);
   const footer = `${isDiscordEditor(op.editor) ? '**One-time view of secrets:**' : 'One-time view of secrets:'} ${bundle.url}`;
@@ -2024,21 +2054,22 @@ async function secureFindings(op, secrets, onReplace = () => {}) {
   const drafts = targets.map(field => {
     const text = getEditorText(field);
     const ownFooter = !long.length || long.includes(field) ? footer : '';
-    return { field, text, nodes: field.isContentEditable ? [...field.childNodes].map(n => n.cloneNode(true)) : null,
-      footer: ownFooter, wanted: applyBundleToText(text, bundle, field, ownFooter), marks };
+    const own = bundleFor(field, bundle);
+    return { field, text, own, nodes: field.isContentEditable ? [...field.childNodes].map(n => n.cloneNode(true)) : null,
+      footer: ownFooter, wanted: applyBundleToText(text, own, field, ownFooter), marks };
   });
   bundle.fields = targets;
   armFallback(bundle);
   try {
-    for (const { field, footer } of drafts) {
-      if (await applyBundleToEditorAsync(field, bundle, footer)) continue;
+    for (const { field, own, footer } of drafts) {
+      if (await applyBundleToEditorAsync(field, own, footer)) continue;
       const detail = field.dataset.secnoteLastReplaceError;
       throw new Error(`Could not replace the secret in this composer${detail ? ` (${detail})` : ''}. Nothing was sent.`);
     }
     // Some apps cut the text, or take the old one back, a moment later.
     await settle(80);
     composerFindings(op); // a field drawn anew
-    if (!drafts.every(d => [d.field, ...op.fields].some(f => holdsText(f, d))) || op.fields.some(f => hasUnprotectedSecrets(f, bundle))) {
+    if (!drafts.every(d => [d.field, ...op.fields].some(f => holdsText(f, d))) || op.fields.some(f => hasUnprotectedSecrets(f, bundleFor(f, bundle)))) {
       throw new Error('The message field did not keep the whole text with the link, so your text was put back. Nothing was sent.');
     }
   } catch (err) {
@@ -2098,7 +2129,7 @@ async function encryptSelection() {
   const secret = { value, type: 'Selected text', chosen: true };
   const item = patternItem(secret, getEditorText(editor));
   if (item && getEditorText(editor).search(patternOf([item])) === -1) return { success: false, error: 'Select text within one paragraph.' };
-  const op = pendingSend = newOperation({ editor, fields: [editor], ttl: settings?.ttl, working: true });
+  const op = pendingSend = newOperation({ editor, selection: true, fields: [editor], ttl: settings?.ttl, working: true });
   showButtonProgress(); // Send waits until the link is there
   try {
     await secureFindings(op, [secret]);

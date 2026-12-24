@@ -163,6 +163,25 @@ test('fallback: a selected number counts on its own only, a code with a dash bef
   assert.equal(await part.post('order 48210'), `order 4{SC:0001}0${footer()}`, 'the user marked a part of a number');
 });
 
+test('fallback: whom a message is for is no copy of a secret', async () => {
+  const send = async (secret, text, to, message) => {
+    const p = page();
+    p.arm([secret], { text });
+    return JSON.parse(await p.post(JSON.stringify({ to, message })));
+  };
+  for (const [secret, to] of [['4821', ['anna.4821@corp.example', '4821@corp.example', 'team4821@corp.example', 'x@4821.example']],
+    ['sunshine26', ['sunshine26@corp.example', 'Ann <ann.sunshine26@corp.example>', 'ann+sunshine26@corp.example']]]) {
+    const message = `password: ${secret}`;
+    assert.deepEqual(await send(secret, message, to, message), { to, message: `password: {SC:0001}${footer()}` });
+  }
+  // A password in front of a host is no address: in the message itself, or in a link behind other words.
+  const url = 'postgres://app:sunshine26@db.corp.example/app';
+  assert.equal((await send('sunshine26', url, '', url)).message, `postgres://app:{SC:0001}@db.corp.example/app${footer()}`);
+  assert.equal((await send('sunshine26', 'password: sunshine26', '', `<a href="${url}">here</a>`)).message,
+    `<a href="postgres://app:{SC:0001}@db.corp.example/app">here</a>${footer()}`);
+  assert.equal((await send('sunshine26', 'sunshine26@corp.example', '', 'sunshine26@corp.example')).message, `{SC:0001}@corp.example${footer()}`);
+});
+
 test('fallback: the link goes to the site itself only, once, also next to an older one', async () => {
   const { post, window, out } = page(['Kx9-mQ2vLp7zT']);
   const text = 'password: Kx9-mQ2vLp7zT';
