@@ -9,24 +9,24 @@
     "test:live": "node tests/live/run.cjs"
   },
   "devDependencies": {
-    "@lexical/plain-text": "0.53.0",
-    "ckeditor5": "49.1.0",
+    "@lexical/plain-text": "0.54.0",
+    "ckeditor5": "49.3.2",
     "esbuild": "0.28.2",
-    "lexical": "0.53.0",
-    "playwright": "1.56.1",
-    "prosemirror-commands": "1.7.2",
-    "prosemirror-history": "1.5.1",
+    "lexical": "0.54.0",
+    "playwright": "1.66.1",
+    "prosemirror-commands": "1.7.3",
+    "prosemirror-history": "1.5.3",
     "prosemirror-keymap": "1.2.3",
-    "prosemirror-model": "1.25.13",
+    "prosemirror-model": "1.26.0",
     "prosemirror-schema-basic": "1.2.5",
     "prosemirror-state": "1.4.4",
-    "prosemirror-view": "1.42.9",
+    "prosemirror-view": "1.45.0",
     "quill": "2.0.3",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "roosterjs": "9.62.0",
-    "slate": "0.147.4",
-    "slate-history": "0.144.0",
-    "slate-react": "0.147.6"
+    "roosterjs": "9.64.0",
+    "slate": "0.148.2",
+    "slate-history": "0.148.1",
+    "slate-react": "0.148.2"
   }
 }
