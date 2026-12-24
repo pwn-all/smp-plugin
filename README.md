@@ -27,8 +27,8 @@ Generated SecNote URLs are bearer secrets until first successful view or expiry.
 |---|---|
 | **40 detection patterns** | API keys (OpenAI, Anthropic, AWS, GitHub, Stripe, GCP, Azure, and more), JWTs, bearer tokens, private keys, TOTP URIs, connection strings, and high-entropy generic tokens |
 | **Shannon entropy analysis** | Optional statistical detection for secrets that don't match a named pattern; configurable sensitivity |
-| **Confirmation modal** | Intercepts the send action and shows a Shadow DOM dialog listing every detected secret before the original plaintext is transmitted; on Send every field of a mail composer or form (To, Subject, body) is checked and listed, and all of them are replaced before the message goes out; what you leave unticked is sent as typed. The whole press on a Send button is held back, so apps that send on mousedown or mouseup (Gmail, Telegram Web A's attachment dialog) are covered too, and so is Enter or Space on a focused Send button. Text that cannot be checked is held as well, never sent silently |
-| **Leaves credential fields alone** | Password (also after "show password"), e-mail, phone, one-time-code and API key / token / secret inputs, and search boxes, are never scanned, so sign-in, settings and search work as usual; a composer with autocomplete (`role=combobox`, as in HuggingChat) is still a composer |
+| **Confirmation modal** | Intercepts the send action and shows a Shadow DOM dialog listing every detected secret before the original plaintext is transmitted; on Send every field of a mail composer or form (To, Subject, body) is checked and listed, and all of them are replaced before the message goes out; what you leave unticked is sent as typed. If the app cuts or drops a part of the replaced text, every field gets back what you typed and nothing is sent. The whole press on a Send button is held back, so apps that send on mousedown or mouseup (Gmail, Telegram Web A's attachment dialog) are covered too, and so is Enter or Space on a focused Send button. Text that cannot be checked is held as well, never sent silently |
+| **Leaves credential fields alone** | Password (also after "show password"), e-mail, phone, one-time-code and API key / token / secret inputs (told by their type, name or label), and search boxes, are never scanned, so sign-in, settings and search work as usual; a composer with autocomplete (`role=combobox`, as in HuggingChat) is still a composer |
 | **AES-256-GCM encryption** | The key lives in the recipient URL fragment — never sent to the SecNote server during note retrieval |
 | **One-time view** | The original unmodified SecNote server software deletes the note on first successful retrieval; configurable TTL (12 h or 24 h) |
 | **Ed25519 response verification** | Every response must carry an `x-secnote-sig-v2` signature bound to the request (method, path, fresh request id, body hash); TOFU trust model; optional pubkey pinning in every link |
@@ -36,7 +36,7 @@ Generated SecNote URLs are bearer secrets until first successful view or expiry.
 | **Custom sites** | Right-click a message field on any HTTPS site (or localhost) → **Protect messages on this site (SMP)**: the site is guarded at once, no reload |
 | **Encrypt selected text** | Select any text in a message field, right-click → **Encrypt selected text (SMP)**: it becomes a `{SC:0001}` placeholder and a SecNote link in place, also text the detector does not flag and on sites SMP does not guard (the click's `activeTab` grant); every copy of that text in the field is replaced |
 | **Ready to use** | The project's SecNote server `https://notes.pwn-all.com` is the default, its signing key pinned in the extension: no setup needed. Any other SecNote server can be set in Settings |
-| **Auto-replace mode** | Skip the confirmation dialog and replace silently on every send of yours; a send made up by a page's script, and a failure, still open the dialog |
+| **Auto-replace mode** | Skip the confirmation dialog and replace silently on every send of yours; an Enter that the app takes for a new line stays one and sends nothing; a send made up by a page's script, and a failure, still open the dialog |
 
 ---
 
@@ -85,11 +85,12 @@ bridge.js
   arms the network fallback in interceptor.js
   replaces secrets with {SC:0001}, {SC:0002}, … in every field, in the editor's model
   appends SecNote URL to message
+  compares them with what was typed: if the app dropped a part, all is put back and nothing is sent
   checks all fields again: something new or changed is not sent, the user is asked
-  repeats the user's send
+  repeats the user's send in the same composer
         │
         ▼
-interceptor.js  (fallback, for 30 s)
+interceptor.js  (fallback, for 30 s or while the placeholder is in the composer)
   looks into fetch / XHR / WebSocket / worker messages of the page
   replaces a secret still in them: plaintext → {SC:…} placeholder
         │
@@ -130,7 +131,11 @@ but they do receive the SecNote bearer URL until it is viewed or expires
 
 ### The network fallback and its limits
 
-Some editors keep their own copy of the text and send that instead of what is on screen. For 30 seconds after a replacement `interceptor.js` therefore looks for the replaced values in what the page sends, also JSON- and URL-encoded, and puts the placeholder there. Only strings that hold the value change; a field that is nothing but the same digits (an id, an amount) stays. The link with its key is added only to requests to the site the user is on, never to another one such as an analytics service. It is a second line behind the replacement in the editor: binary bodies (`Blob`, `ArrayBuffer`), the page's own workers and form posts by navigation are not looked into, and a page can switch it off for itself.
+Some editors keep their own copy of the text and send that instead of what is on screen. For 30 seconds after a replacement `interceptor.js` therefore looks for the replaced values in what the page sends, also JSON- and URL-encoded, and puts the placeholder there; while the placeholder is still in the composer, each Enter or click of yours starts the 30 seconds anew. Only strings that hold the value change: names in JSON, dates, longer numbers and a field that is nothing but the same digits (an id, an amount) stay.
+
+The link with its key is added only to requests to the site the user is on: its host and the hosts below it, and the whole domain for the built-in apps (`files.slack.com` from `app.slack.com`). A request to any other host, such as an analytics service or an API of the site on another domain, gets the placeholder alone. Messages the page posts to its own workers and message ports get the link too: the page opened those channels itself, and the address at the other end of a port cannot be told, so a page that passes your message to a widget of another site through a port passes the link as well.
+
+It is a second line behind the replacement in the editor: binary bodies (`Blob`, `ArrayBuffer`), a `Request` body over 5 MB or not complete within a second, what the page's workers send themselves, and form posts by navigation are not looked into, and a page can switch it off for itself.
 
 ### Component summary
 
@@ -142,7 +147,7 @@ Some editors keep their own copy of the text and send that instead of what is on
 | `dist/secretDetector.js` | Isolated | Secret-detection engine (40 patterns + entropy), plain JavaScript maintained in this file: there is no other source and no build. Chromium injects a content-script file once per frame, so it runs only next to `bridge.js`; `bridge.js` marks a composer that holds a secret with `data-secnote-sensitive="1"` for `interceptor.js` |
 | `vendor/argon2.js` | Service worker, isolated | Argon2id in plain JavaScript, byte-identical copy of secure-notes `website/argon2.js` |
 | `pow.js` | Service worker, isolated | The proof-of-work search. The service worker asks the guard's tab to run it: Chrome runs extension service workers at background priority (Efficiency mode on Windows), several times slower |
-| `popup.html/js` | Extension popup | Says whether the current page is protected (a trusted server is set and the guard runs there), quick-open settings, manual scan |
+| `popup.html/js` | Extension popup | Says whether the current page, or only a frame in it, is protected (a trusted server is set and the guard runs there), quick-open settings, manual scan of the message field used last |
 | `options.html/js` | Extension options page | Server and its key, link lifetime, behavior, patterns, sites on/off |
 
 ---
@@ -198,7 +203,7 @@ SMP works out of the box with the project's server `https://notes.pwn-all.com`; 
 
 The SecNote server needs no permission: secure-notes answers any origin (CORS). A reverse proxy in front of your own server must leave those headers in place.
 
-The extension never reads cookies or browsing history. On the sites it guards it reads the message fields, and for 30 seconds after a replacement what the page sends, to look for the replaced values; all of that stays in the browser.
+The extension never reads cookies or browsing history. On the sites it guards it reads the message fields, and after a replacement, for 30 seconds or while the placeholder is still in the composer, what the page sends, to look for the replaced values; all of that stays in the browser.
 
 ---
 
@@ -223,9 +228,9 @@ The extension never reads cookies or browsing history. On the sites it guards it
 | Generic | Password (the word *password* in 20+ languages: `пароль от почты: …`, `Kennwort lautet …`, `密码：…`), PIN code, API key / secret, auth token, generic secret, credential pair, sensitive key/value, language-agnostic credential, license / product key (two forms), high-entropy token |
 
 
-**How the generic tiers decide.** A *language-agnostic credential* is a `label value` or `label: value` line. Under any label the value must look like a typed password: letters and digits, three character classes including a lower-case letter, not words joined by separators. A PIN, a code or a weaker value counts only under a label that names a credential in some language (`Код: 482913`, `PIN: 4821`, `Код подтверждения: 739204`). The *high-entropy* tier needs 12+ characters of all four classes, or 8+ characters of letters and digits next to a credential word. Its entropy bar is 85% of the most a string of that length can have, 75% next to a credential word: Shannon entropy over a string's own characters cannot exceed log2(length), so a fixed 3.5-bit bar used to reject most random 12-character passwords. A password of letters only (`Пароль: kjHgfdSaPo`) counts after a credential word if it reaches that bar and has capitals inside; one of lower-case letters only cannot be told from a word. Quoted values are taken whole, spaces included (`password: "two words 7"`). No tier treats these as secrets: e-mail addresses, links, host names, paths, file names, versions, dates, @handles, wallet addresses, `sha512-…` digests, or words joined by separators (branch names, slugs, `COVID-19`). Sentence punctuation after a value (`…is Hunter2-Corp.`) and a closing quote or bracket are not part of the secret.
+**How the generic tiers decide.** A *language-agnostic credential* is a `label value` or `label: value` line. Under any label the value must look like a typed password: letters and digits, three character classes including a lower-case letter, not words joined by separators. A PIN, a code or a weaker value counts only under a label that names a credential in some language (`Код: 482913`, `PIN: 4821`, `Код подтверждения: 739204`). The *high-entropy* tier needs 12+ characters of all four classes, or 8+ characters of letters and digits next to a credential word. Its entropy bar is 85% of the most a string of that length can have, 75% next to a credential word: Shannon entropy over a string's own characters cannot exceed log2(length), so a fixed 3.5-bit bar used to reject most random 12-character passwords. A password of letters only counts after a credential word if it holds 3.5 bits (some twelve letters, hardly one twice: `password: abcdefghijkl`), or, when shorter, if it reaches the 85% bar and has capitals inside (`Пароль: kjHgfdSaPo`); a short one of lower-case letters only cannot be told from a word. Quoted values are taken whole, spaces included (`password: "two words 7"`). No tier treats these as secrets: e-mail addresses, links, host names, paths, file names, versions, dates, @handles, wallet addresses, `sha512-…` digests, or words joined by separators (branch names, slugs, `COVID-19`). Sentence punctuation after a value (`…is Hunter2-Corp.`) and a closing quote or bracket are not part of the secret.
 
-`tests/fixtures/detector-corpus.cjs` holds the labelled messages: about 100 leaks and 130 ordinary messages in a dozen languages, with no false alarm and no miss allowed. `tests/detector.test.cjs` also generates passwords and ordinary identifiers from a fixed seed and checks recall and false alarms of the keyword-free tiers.
+`tests/fixtures/detector-corpus.cjs` holds the labelled messages: more than 100 leaks and 130 ordinary messages in a dozen languages, with no false alarm and no miss allowed. `tests/detector.test.cjs` also generates passwords and ordinary identifiers from a fixed seed and checks recall and false alarms of the keyword-free tiers.
 
 </details>
 
@@ -236,9 +241,9 @@ The extension never reads cookies or browsing history. On the sites it guards it
 | Setting | Default | Description |
 |---|---|---|
 | API Endpoint | `https://notes.pwn-all.com` | SecNote server base URL; the default server's key is pinned in the extension (forgetting it in Settings is kept) |
-| Link lifetime | 24 h | Maximum note lifetime before server auto-deletes; first successful view deletes earlier |
+| Link lifetime | 24 h | Maximum note lifetime before server auto-deletes; first successful view deletes earlier. A server may keep notes for less than that; the message field then says for how long |
 | Pin pubkey | on | Embed server public key in every generated link so recipients can verify |
-| Auto-replace | off | Skip the confirmation dialog |
+| Auto-replace | off | Skip the confirmation dialog; on Enter the text is replaced and the Enter repeated, so in an app where Enter is a new line nothing is sent |
 | Statistical detection | on | Entropy-based detection for secrets without a named pattern |
 | Sensitivity | medium | Entropy threshold — low: 4.0 bit, medium: 3.5 bit, high: 3.0 bit |
 | Enabled patterns | all | Toggle individual detection rules |

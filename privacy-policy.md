@@ -20,7 +20,7 @@ The developer of this extension **does not collect any user data and does not re
 When a user types in a supported messaging application (Slack, Discord, Telegram Web, Microsoft Teams, WhatsApp Web, Gmail, Google Chat, LinkedIn messaging, Proton Mail, Outlook Web App, or custom sites configured by the user), the extension scans the message text for secrets using local pattern matching.
 
 - All scanning is performed **entirely inside the user's browser**.
-- For 30 seconds after a secret was replaced, the extension also looks into what the page itself sends (requests, messages to the page's workers) for that same secret and replaces it there. This too happens inside the browser only.
+- After a secret was replaced, for 30 seconds or as long as the message with the placeholder is still in the field, the extension also looks into what the page itself sends (requests, messages to the page's workers) for that same secret and replaces it there. This too happens inside the browser only.
 - Message content is **never logged, stored, or transmitted**, except for the encrypted secret described in section 2.2.
 
 ### 2.2 Encrypted secret — sent to the SecNote server in the settings
@@ -32,7 +32,7 @@ When the user chooses to protect a detected secret, or selects text and chooses 
 3. With it go a hash of the key (which lets the server check that a reader has the link, and from which the key cannot be recovered), the chosen lifetime, the solution of the server's proof-of-work task and a random request number.
 4. The **decryption key is never sent to the server** — it is embedded only in the URL fragment (`#key`), which browsers never include in HTTP requests.
 
-Whichever server is used, it stores only ciphertext and never receives the decryption key with a request, so neither the developer nor the server operator can read the stored text. The web page that opens a link and decrypts the note in the recipient's browser is served by the same server; it reads the key from the link there, so the recipient relies on that page being the published one. The SecNote server software deletes a note on its first successful view, or when its lifetime (12 h or 24 h) ends. Like any web server, the server sees the network address of the browser that connects to it. A server the user sets instead of the default one is under the control of its own operator; users should review that operator's privacy policy.
+Whichever server is used, it stores only ciphertext and never receives the decryption key with a request, so neither the developer nor the server operator can read the stored text. The web page that opens a link and decrypts the note in the recipient's browser is served by the same server; it reads the key from the link there, so the recipient relies on that page being the published one. The SecNote server software deletes a note on its first successful view, or when its lifetime (12 h or 24 h at most) ends. Like any web server, the server sees the network address of the browser that connects to it. A server the user sets instead of the default one is under the control of its own operator; users should review that operator's privacy policy.
 
 The extension uses `credentials: 'omit'` and `referrerPolicy: 'no-referrer'` for all network requests, so no cookies or referrer headers are sent.
 

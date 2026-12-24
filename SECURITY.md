@@ -65,7 +65,7 @@ salt = SHA-256("secnote-pow-argon2id-v1" ‖ challenge ‖ SHA-256(ttl_be64 ‖ 
 Argon2id(password = nonce, salt, m, t, p, 32-byte tag)[0..bits] === 0…0
 ```
 
-The server sets the parameters per request; the extension refuses any other scheme and anything outside the specification's client ranges (bits 1–12, rounds 1–16, memory up to 64 MiB, t 1–8, p 1–4). At the server defaults (4 MiB, 4 bits × 4 rounds) a note costs about 64 Argon2id evaluations, about one second. The service worker sends the salt and parameters to the content script of the tab the note is made from, which solves it (Chrome runs extension service workers at background priority, several times slower), and solves it itself if the tab cannot be reached; the server checks the answer either way. The search stops when the user cancels, and after 60 seconds, whatever the server asks for. Argon2id comes from `vendor/argon2.js`, a byte-identical copy of the SecNote frontend's implementation, checked against SecNote's interoperability vector in `tests/`.
+The server sets the parameters per request; the extension refuses any other scheme and anything outside the specification's client ranges (bits 1–12, rounds 1–16, memory up to 64 MiB, t 1–8, p 1–4). At the server defaults (4 MiB, 4 bits × 4 rounds) a note costs about 64 Argon2id evaluations, about one second. The service worker sends the salt and parameters to the content script of the tab the note is made from, which solves it (Chrome runs extension service workers at background priority, several times slower), and solves it itself if the tab cannot be reached; the server checks the answer either way. The search stops when the user cancels, and after 60 seconds in all (the tab's time and the service worker's together), whatever the server asks for. Argon2id comes from `vendor/argon2.js`, a byte-identical copy of the SecNote frontend's implementation, checked against SecNote's interoperability vector in `tests/`.
 
 ### Trust On First Use (TOFU)
 
@@ -78,7 +78,7 @@ On first connection to a new SecNote endpoint the extension:
 
 To revoke trust, open Settings, press the **!** next to the server and choose **Forget key**; **Test connection** then offers the server's key again.
 
-The trusted keys and the other settings can be read and changed only by the extension's own pages and its service worker (`chrome.storage` access level `TRUSTED_CONTEXTS`), not by the scripts that run in web pages.
+The storage of the trusted keys and the other settings is open only to the extension's own pages and its service worker (`chrome.storage` access level `TRUSTED_CONTEXTS`). The content scripts, which run next to web pages, can change nothing there; they ask the worker for the settings they work by (the server address, lifetime, patterns and sites) and never get the trusted keys.
 
 The default server, `https://notes.pwn-all.com`, skips the first use: its key `f-yi4ogR3hGaQZ3MlWoncdkpWvAzoEmsSiVRUDDFwjw` ships in `background.js` as the trusted key of a user who has not trusted any server yet. A key the user forgets in Settings stays forgotten; a user who trusted other servers before adds this one by TOFU.
 
@@ -94,7 +94,7 @@ The extension uses two distinct JavaScript execution contexts per tab:
 
 ### MAIN world (`interceptor.js`)
 
-Runs with direct access to the page's JavaScript environment. Required to intercept `fetch`, `XMLHttpRequest`, `WebSocket`, `sendBeacon`, worker and port messages, and Lexical editors' internal state (WhatsApp Web, and Lexical composers on custom sites). It runs no secret detection: Chromium injects a content-script file once per frame, into the first world that lists it, so the detector lives in the isolated world and `bridge.js` marks a composer that holds a secret with `data-secnote-sensitive="1"`. The request-body patching is armed by `bridge.js` only after the user chose Secure & Send (or auto-replace ran), right before the composer is edited, ends after 30 seconds or with a **Send as-is**, and works on every site the script runs on, including custom sites. It adds the link only to requests to the same site; requests elsewhere get the placeholder alone. Because it runs in the page context it shares the same trust level as page scripts.
+Runs with direct access to the page's JavaScript environment. Required to intercept `fetch`, `XMLHttpRequest`, `WebSocket`, `sendBeacon`, worker and port messages, and Lexical editors' internal state (WhatsApp Web, and Lexical composers on custom sites). It runs no secret detection: Chromium injects a content-script file once per frame, into the first world that lists it, so the detector lives in the isolated world and `bridge.js` marks a composer that holds a secret with `data-secnote-sensitive="1"`. The request-body patching is armed by `bridge.js` only after the user chose Secure & Send (or auto-replace ran), right before the composer is edited, ends after 30 seconds (which start anew with the user's Enter or click while the placeholder is still in the composer) or with a **Send as-is**, and works on every site the script runs on, including custom sites. It adds the link only to requests to the same site (this host and those below it; the whole domain for the built-in apps) and to messages over workers and ports the page opened itself; requests elsewhere get the placeholder alone. Because it runs in the page context it shares the same trust level as page scripts.
 
 **Attack surface**: A page-level XSS, compromised page script, or malicious extension with DOM access can read secrets directly from the composer before SMP acts. SMP cannot protect against that class of attacker. The MAIN-world interceptor may briefly receive plaintext replacement values, but this does not materially increase exposure beyond the fact that the page already controls the editor. SMP limits blast radius by keeping encryption keys and SecNote API calls in the service worker, validating message origins, and keeping replacement state temporary.
 
@@ -121,7 +121,7 @@ All cross-world and cross-frame `postMessage` calls in the extension follow thes
 | Isolated → MAIN | Target origin explicitly set to `window.origin`; never `'*'` |
 | Parent ↔ iframe | `e.origin` checked against known origin; `e.source` used for reply targeting |
 
-Two DOM events of the same window go between the worlds: `secnote-guard-send-blocked` (interceptor → bridge: a marked composer's send was held; it carries no findings, the bridge scans the text itself) and `secnote-fallback` (bridge → interceptor: the values just replaced and the link, delivered before the editor changes). A page can fire both; the first only opens the dialog, the second changes only the page's own requests.
+Two DOM events of the same window go between the worlds: `secnote-guard-send-blocked` (interceptor → bridge: a marked composer's send was held; it carries no findings, the bridge scans the text itself) and `secnote-fallback` (bridge → interceptor: the values replaced lately and their links, delivered before the editor changes). A page can fire both; the first only opens the dialog, the second changes only the page's own requests.
 
 Failure to enforce these checks would allow a cross-origin frame (ad iframe, embedded widget) to resolve pending replacement handles with arbitrary data or inject text into the editor.
 
@@ -133,9 +133,9 @@ Failure to enforce these checks would allow a cross-origin frame (ad iframe, emb
 
 `dist/secretDetector.js` runs in the isolated world and scans editor text. It deliberately skips:
 
-- Credential and personal-info fields, where a secret is typed on purpose: `type="password"` (also after a "show password" toggle turns it into `type="text"`), `email`/`tel` inputs, `inputmode` tel/email/numeric/decimal (Telegram's phone field, one-time codes), one-time-code and credit-card `autocomplete`, and inputs whose name, id, label or placeholder names a password, secret, token or API/access/private key, or an e-mail, phone, login or address
+- Credential and personal-info fields, where a secret is typed on purpose: `type="password"` (also after a "show password" toggle turns it into `type="text"`), `email`/`tel` inputs, `inputmode` tel/email/numeric/decimal (Telegram's phone field, one-time codes), one-time-code and credit-card `autocomplete`, and inputs whose name, id, label (also a `<label>` element) or placeholder names a password, secret, token or API/access/private key, or an e-mail, phone, login or address
 - Search boxes: `role=searchbox` editors, `role=combobox` editors labelled as a search (Discord's server search), and inputs named or labelled search (Telegram's `#telegram-search-input`). A combobox composer with autocomplete (HuggingChat) is scanned
-- Strings already containing `{SC:…}` placeholders (no re-encryption loops)
+- `{SC:…}` placeholders themselves (no re-encryption loops); the text next to one is scanned like any other
 - SecNote footer lines (`One-time view of secrets: <url>`) whose address has the form of a note link; any other address behind these words, and text typed after such a line, is still scanned
 - Bare URLs (`see https://…`); URLs with embedded credentials or token parameters are still detected
 - Strings matching common test/example/placeholder patterns (reduces false positives)
