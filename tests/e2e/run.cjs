@@ -1657,27 +1657,36 @@ e2e('options page: the key to trust is of the server in the field; what is switc
   }
 });
 
+// What the popup says about a tab: opened for it, and with `scan` after its Scan button. A test cannot
+// open it over the page, where it asks for the active tab, so that answer is given to it.
+async function popupStatus(url, scan = false) {
+  const popup = await context.newPage();
+  const errors = [];
+  popup.on('pageerror', e => errors.push(String(e)));
+  try {
+    const tabId = await sw.evaluate(async url => (await chrome.tabs.query({ url }))[0].id, url);
+    await popup.addInitScript(id => {
+      chrome.tabs.query = async () => [{ id }];
+      window.close = () => { document.getElementById('statusText').textContent = 'closed'; };
+    }, tabId);
+    await popup.goto(new URL('popup.html', sw.url()).href);
+    const status = () => popup.textContent('#statusText');
+    const changedFrom = text => popup.waitForFunction(old => document.getElementById('statusText').textContent !== old, text, { timeout: 5000 });
+    await changedFrom('Loading…');
+    if (scan) { const before = await status(); await popup.click('#scanBtn'); await changedFrom(before); }
+    assert.deepEqual(errors, []);
+    return await status();
+  } finally {
+    await popup.close();
+  }
+}
+
 e2e('options page: a custom site switched on again guards the tab that was open; the popup says what is on', async () => {
   const svc = service('Custom: Mattermost');
   const { id } = CUSTOM_RULES.find(r => r.label === svc.name);
   const pill = `#customPills [data-rule="${id}"] .pill-main`;
   const opt = await context.newPage();
-  const popup = await context.newPage();
   let page;
-  // The popup asks for the active tab, which would be itself here.
-  const popupStatus = async (tabUrl, scan) => {
-    await popup.goto(new URL('popup.html', sw.url()).href);
-    await popup.waitForFunction(() => document.getElementById('statusText').textContent !== 'Loading…');
-    await popup.evaluate(async ({ url, scan }) => {
-      const [tab] = await chrome.tabs.query({ url });
-      chrome.tabs.query = async () => [tab];
-      window.close = () => { document.getElementById('statusText').textContent = 'closed'; };
-      if (scan) document.getElementById('scanBtn').click();
-      else document.head.append(Object.assign(document.createElement('script'), { src: 'popup.js?again' }));
-    }, { url: tabUrl, scan });
-    await popup.waitForTimeout(700);
-    return popup.textContent('#statusText');
-  };
   try {
     await opt.goto(new URL('options.html', sw.url()).href);
     await opt.click(pill);
@@ -1702,8 +1711,108 @@ e2e('options page: a custom site switched on again guards the tab that was open;
   } finally {
     await sw.evaluate(rules => chrome.storage.sync.set({ customRules: rules }), CUSTOM_RULES);
     await page?.close();
-    await popup.close();
     await opt.close();
+  }
+});
+
+e2e('options: the popup on a page of which only frames are guarded, and Scan in the frame used last', async () => {
+  const [first, second] = [service('Custom: Mattermost'), service('Custom: chat widget that sends on keypress')];
+  const page = await context.newPage();
+  try {
+    await page.route(`https://${PLAIN_HOST}/**`, route => route.fulfill({ contentType: 'text/html',
+      body: `<!doctype html><iframe id="a" src="${first.url}"></iframe><iframe id="b" src="${second.url}"></iframe>` }));
+    await page.goto(`https://${PLAIN_HOST}/`);
+    for (const frame of page.frames().slice(1)) await frame.waitForFunction(() => window.__ready);
+    await page.waitForTimeout(400);
+    const url = `https://${PLAIN_HOST}/*`;
+    assert.equal(await popupStatus(url), 'Protection is on for a part of this page only');
+    for (const [id, svc] of [['#a', first], ['#b', second]]) await typeMessage(page, { ...svc, editorFrame: id }, LINES.slice(0, 2));
+    assert.equal(await popupStatus(url, true), 'closed');
+    const dialogs = () => Promise.all(['#a', '#b'].map(id => page.frameLocator(id).locator('#secureBtn').count()));
+    assert.deepEqual(await dialogs(), [0, 1]);
+    await page.frameLocator('#b').locator('#cancelBtn').click();
+    await page.frameLocator('#a').locator(first.editor).click();
+    assert.equal(await popupStatus(url, true), 'closed');
+    assert.deepEqual(await dialogs(), [1, 0]);
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('options page: settings that were not read are not shown as defaults, nor saved over', async () => {
+  const page = await context.newPage();
+  const { apiEndpoint, customRules } = await sw.evaluate(() => chrome.storage.sync.get(['apiEndpoint', 'customRules']));
+  try {
+    await page.addInitScript(() => {
+      const get = chrome.storage.sync.get.bind(chrome.storage.sync);
+      let failures = 1;
+      chrome.storage.sync.get = (keys, done) => {
+        if (!failures--) { chrome.storage.sync.get = get; get(keys, done); return; }
+        Object.defineProperty(chrome.runtime, 'lastError', { configurable: true, value: { message: 'IO error' } });
+        done(undefined);
+        delete chrome.runtime.lastError;
+      };
+    });
+    await page.goto(new URL('options.html', sw.url()).href);
+    assert.match(await page.textContent('#saveMsg'), /not read: IO error/);
+    assert.equal(await page.isDisabled('#saveBtn'), true);
+    await page.waitForFunction(url => document.getElementById('apiEndpoint').value === url, apiEndpoint, { timeout: 6000 });
+    assert.equal(await page.isDisabled('#saveBtn'), false);
+    assert.equal(await page.locator('#customPills [data-rule]').count(), customRules.length);
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('options page: what a test or a trust click said about one server is not shown for the next', async () => {
+  const { trustedApiKeys } = await sw.evaluate(() => chrome.storage.sync.get('trustedApiKeys'));
+  const page = await context.newPage();
+  try {
+    await sw.evaluate(() => chrome.storage.sync.set({ trustedApiKeys: {} }));
+    await page.goto(new URL('options.html', sw.url()).href);
+    await page.waitForFunction(url => document.getElementById('apiEndpoint').value === url, server.endpoint);
+    await page.click('#testBtn');
+    await page.locator('#tofuPanel').waitFor({ timeout: 15000 });
+    await page.evaluate(() => {
+      const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+      chrome.runtime.sendMessage = (msg, done) => send(msg, msg.action === 'trustPubkey' ? r => setTimeout(done, 500, r) : done);
+    });
+    await page.click('#tofuTrustBtn');
+    await page.fill('#apiEndpoint', 'https://localhost:9');
+    await page.waitForFunction(() => !document.getElementById('tofuTrustBtn').disabled);
+    await page.waitForTimeout(300);
+    assert.equal(await page.textContent('#testResult'), '', 'the first server was trusted, not this one');
+
+    await page.fill('#apiEndpoint', server.endpoint);
+    await page.click('#testBtn');
+    await page.waitForFunction(() => /ok/.test(document.getElementById('testResult').className), null, { timeout: 15000 });
+    await page.click('#resetBtn');
+    assert.equal(await page.textContent('#testResult'), '', 'the test was of the server before Reset');
+  } finally {
+    await sw.evaluate(keys => chrome.storage.sync.set({ trustedApiKeys: keys }), trustedApiKeys);
+    await page.close();
+  }
+});
+
+e2e('custom: a server that keeps the link for less than was chosen: the user is told', async () => {
+  const svc = service('Custom: Mattermost');
+  const { page } = await openService(svc);
+  try {
+    await sw.evaluate(() => {
+      globalThis.realCreate ||= createSecureNote;
+      globalThis.createSecureNote = async (...args) => ({ ...await realCreate(...args), ttl: 5400 });
+    });
+    await typeMessage(page, svc, LINES.slice(0, 2));
+    const before = sent.length;
+    await triggerSend(page, svc);
+    await page.locator('#secureBtn').waitFor({ timeout: 5000 });
+    assert.match(await page.textContent('.ttl-row'), /works once, for up to/);
+    await page.click('#secureBtn');
+    assert.equal((await waitForSent(before, new URL(svc.url).host)).length, 1);
+    assert.match(await hintText(page) ?? '', /keeps the link for 1\.5 h only/);
+  } finally {
+    await sw.evaluate(() => { globalThis.createSecureNote = realCreate; });
+    await page.close();
   }
 });
 

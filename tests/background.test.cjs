@@ -446,6 +446,7 @@ live('creates notes on a real SecNote server that the recipient can open', async
   const text = 'SC:0001 [Password]: Hunter2-Пароль-🔑\nSC:0002 [GitHub Token]: gh\x70_' + 'a1B2'.repeat(9);
   const created = await bg.send({ action: 'secureText', text, ttl: 43200 });
   assert.equal(created.success, true, created.error);
+  assert.equal(created.ttl, 43200, 'how long the server keeps it');
   const url = new URL(created.url);
   assert.equal(url.searchParams.get('pin'), server.pubkey);
   assert.equal(await server.viewNote(created.url), text);

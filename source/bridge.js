@@ -636,6 +636,7 @@ function isSendButton(el) {
 
 let settings          = null;  // cached settings
 let lastFocusedEditor = null;  // last editor that had focus — fallback for button clicks
+let lastFocusAt       = 0;
 let allowNextUserSend = null;  // { editor, fields, text, expiresAt } — one real send after manual replay fallback
 let replaying         = null;  // the held send being replayed: what was decided on goes through
 const pendingLexicalReplacements = new Map();
@@ -649,6 +650,7 @@ const checkedSendEvents = new WeakSet();
 //   fields                 the composer's fields when they were last looked at
 //   kept                   the values the user chose to send as they are
 //   secured, edited        the replacement is done; the text had changed by then
+//   shorter                what to tell when the server keeps the note for less than was asked
 // While it is set every other send waits. Cancel clears it, and work still running for it stops at
 // the next `op !== pendingSend`.
 let pendingSend = null;
@@ -852,7 +854,7 @@ function pressEnter(op) {
 // The text stays in the composer and the user's own next Enter or click sends it.
 function leaveSendToUser(op, message) {
   markNextUserSend(op);
-  showManualSendHint(op.editor, `${op.secured ? 'Secured.' : 'Not secured.'} ${message}`);
+  showManualSendHint(op.editor, `${op.secured ? 'Secured.' : 'Not secured.'} ${message}${op.shorter ?? ''}`);
 }
 
 // Presses the Send button of the composer around a field (or around the frame a field is in).
@@ -892,10 +894,11 @@ function finishSend(op) {
   // The user approved the text as it was; what they typed since is not ready to go.
   if (op.secured && op.edited) {
     focusEditor(editor);
-    showManualSendHint(editor, 'Secured, not sent: the text changed meanwhile. Send it again.');
+    showManualSendHint(editor, `Secured, not sent: the text changed meanwhile. Send it again.${op.shorter}`);
     return;
   }
 
+  if (op.shorter) showManualSendHint(editor, `Secured.${op.shorter}`);
   // interceptor.js (page world) holds a send of its own accord while the editor is marked.
   const marked = isGuardedChatEditor(editor);
   if (marked) editor.dataset.secnoteAllowSendOnce = '1';
@@ -957,19 +960,24 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       .then(n => sendResponse(Array.from(n)), err => sendResponse({ error: err.message }));
     return true;
   }
+  // The popup asks every frame which of them to scan.
+  if (msg.action === 'findField' && fieldToScan()) safeSend({ action: 'messageField', at: lastFocusAt }).catch(() => {});
   if (msg.action === 'manualScan') {
-    const editor =
-      resolveEditorElement(deepActiveElement()) ||
-      (lastFocusedEditor?.isConnected ? lastFocusedEditor : null) ||
-      pickBestEditor(document.querySelectorAll(getActiveEditorQuery())) ||
-      findEditorInSameOriginFrames();
+    const editor = fieldToScan();
     if (!editor) return;
     const op = newOperation({ editor, byUser: true, scopes: composerScopes(editor, findSendButtonNear(editor)) });
     const findings = composerFindings(op);
     if (findings.length && !pendingSend) holdSend(op, findings);
-    sendResponse({ found: findings.length }); // a frame without a message field leaves the answer to the others
+    sendResponse({ found: findings.length });
   }
 });
+
+function fieldToScan() {
+  return resolveEditorElement(deepActiveElement()) ||
+    (lastFocusedEditor?.isConnected ? lastFocusedEditor : null) ||
+    pickBestEditor(document.querySelectorAll(getActiveEditorQuery())) ||
+    findEditorInSameOriginFrames();
+}
 
 // ─── Modal ────────────────────────────────────────────────────────────────────
 
@@ -1144,7 +1152,7 @@ function buildModalHTML(secrets, defaultTtl, kept) {
         <div class="modal-body">
           <ul class="secrets-list">${items}</ul>
           <div class="ttl-row">
-            <span id="ttlLabel">Link self-destructs after</span>
+            <span id="ttlLabel">Link works once, for up to</span>
             <div class="segmented" role="radiogroup" aria-labelledby="ttlLabel">${ttlOpts}</div>
           </div>
           <div class="progress" id="progress" role="status">
@@ -1843,6 +1851,7 @@ async function secureFindings(op, secrets, onReplace = () => {}) {
   if (op !== pendingSend) return false;
   if (!resp?.success) throw new Error(resp?.error || 'No response from the extension.');
   bundle.url = resp.url;
+  op.shorter = resp.ttl < op.ttl ? ` This server keeps the link for ${+(resp.ttl / 3600).toFixed(1)} h only.` : '';
 
   // The user can go on typing while the note is made: work with the text as it is now, and touch
   // nothing if a value in it is no longer the one in the note ("…zT" became "…zTX9").
@@ -1942,6 +1951,7 @@ async function encryptSelection() {
   const op = pendingSend = newOperation({ editor, fields: [editor], ttl: settings?.ttl });
   try {
     await secureFindings(op, [secret]);
+    if (op.shorter) showManualSendHint(editor, `Secured.${op.shorter}`);
     return { success: true };
   } catch (err) {
     return { success: false, error: err.message };
@@ -2288,6 +2298,7 @@ document.addEventListener('focusin', e => {
   const editor = resolveEditorElement(eventTarget(e));
   if (editor) {
     lastFocusedEditor = editor;
+    lastFocusAt = Date.now();
     updateDiscordEditorSensitivity(editor);
   }
 });

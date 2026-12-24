@@ -853,7 +853,7 @@ async function createSecureNote(text, rawApiEndpoint, ttl, pinPubkey = true, fra
   }
   if (!NID_RE.test(result.nid)) throw new Error('server returned invalid note ID');
 
-  return buildShareUrl(apiEndpoint, result.nid, toB64u(keyBytes), pubkeyB64, pinPubkey);
+  return { url: buildShareUrl(apiEndpoint, result.nid, toB64u(keyBytes), pubkeyB64, pinPubkey), ttl: effectiveTtl };
 }
 
 // Actions only the extension's own pages (settings, popup) may ask for. Content scripts run in
@@ -881,8 +881,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return;
         }
         const frame = Number.isInteger(sender.tab?.id) ? { tabId: sender.tab.id, frameId: sender.frameId ?? 0, opId: msg.opId } : null;
-        const url = await createSecureNote(msg.text, apiEndpoint, msg.ttl ?? ttl, pinPubkey, frame);
-        sendResponse({ success: true, url });
+        const note = await createSecureNote(msg.text, apiEndpoint, msg.ttl ?? ttl, pinPubkey, frame);
+        sendResponse({ success: true, ...note });
       } catch (err) {
         sendResponse({ success: false, error: err.message || 'Unknown error' });
       }
