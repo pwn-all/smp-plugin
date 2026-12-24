@@ -132,6 +132,26 @@ test('endpoint, custom-site and settings normalisation', () => {
     `https://n.example/?p=${'A'.repeat(22)}#${'K'.repeat(43)}`);
 });
 
+test('proof-of-work: a time limit of its own, stops when cancelled, and a tab that gave up is not tried again', async () => {
+  const bg = loadBackground();
+  let now = Date.now();
+  bg.Date = { now: () => now };
+  let evaluations = 0;
+  bg.SecNoteArgon2 = { argon2id: () => { evaluations++; now += 1000; return new Uint8Array(32).fill(255); }, releaseMemory() {} };
+  const init = { bits: 12, rounds: 16, m: 65536, t: 8, p: 1, expiresAt: now / 1000 + 86400, challenge: vector.challenge };
+  await assert.rejects(bg.solvePowNonces(new Uint8Array(32), init), /too much proof-of-work/);
+  assert.ok(evaluations <= 61, `${evaluations} s of work`);
+
+  evaluations = 0;
+  await assert.rejects(bg.solvePowNonces(new Uint8Array(32), init, () => evaluations >= 3), /cancelled/);
+  assert.equal(evaluations, 3);
+
+  evaluations = 0;
+  bg.chrome.tabs = { sendMessage: async () => ({ error: 'cancelled' }) };
+  await assert.rejects(bg.solvePoW(init, 86400, 'AAAA', { tabId: 1, frameId: 0, opId: 4 }), /cancelled/);
+  assert.equal(evaluations, 0, 'the worker started the search over');
+});
+
 test('concurrent custom-site refreshes do not register duplicate script IDs', async () => {
   // Options' Save triggers two refreshes at once: storage.onChanged and the refreshContentScripts message.
   const bg = loadBackground({ stored: { customRules: [{ id: 'r', pattern: '*://chat.example.com/**', inputType: 'div' }] } });

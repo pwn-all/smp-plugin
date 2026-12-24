@@ -425,7 +425,7 @@ function validateInit(body) {
 
 // secure-notes docs/pow-spec.md §4: `rounds` distinct 8-byte nonces whose
 // Argon2id(nonce, SHA-256(domain ‖ challenge ‖ SHA-256(ttl_be64 ‖ blob))) tags start with `bits` zero bits.
-// `frame` ({ tabId, frameId }) is the guard that asked for the note.
+// `frame` ({ tabId, frameId, opId }) is the guard that asked for the note, and for which send.
 async function solvePoW(init, ttl, blobB64, frame = null) {
   const challengeBytes = fromB64u(init.challenge, 24, 'PoW challenge');
   const ttlBuf = new Uint8Array(8);
@@ -437,10 +437,12 @@ async function solvePoW(init, ttl, blobB64, frame = null) {
 
   // Chrome runs an extension's service worker at background priority (Efficiency mode on Windows,
   // crbug.com/367755343), several times slower than a page, so the tab the user is in solves it.
-  // Its answer is checked by the server; if the tab cannot answer, the worker solves it here.
+  // Its answer is checked by the server; if the tab cannot be reached, the worker solves it here.
+  // A tab that gave up (cancelled, out of time) is not tried again.
   if (frame) {
-    const found = await chrome.tabs.sendMessage(frame.tabId, { action: 'solvePow', salt: [...salt], init },
+    const found = await chrome.tabs.sendMessage(frame.tabId, { action: 'solvePow', salt: [...salt], init, opId: frame.opId },
       { frameId: frame.frameId }).catch(() => null);
+    if (found?.error) throw new Error(found.error);
     if (Array.isArray(found) && found.length === init.rounds * POW_NONCE_BYTES) return toB64u(Uint8Array.from(found));
   }
   return toB64u(await solvePowNonces(salt, init));
@@ -861,7 +863,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ success: false, error: 'API endpoint not configured. Open Secure Messages Plugin settings.' });
           return;
         }
-        const frame = Number.isInteger(sender.tab?.id) ? { tabId: sender.tab.id, frameId: sender.frameId ?? 0 } : null;
+        const frame = Number.isInteger(sender.tab?.id) ? { tabId: sender.tab.id, frameId: sender.frameId ?? 0, opId: msg.opId } : null;
         const url = await createSecureNote(msg.text, apiEndpoint, msg.ttl ?? ttl, pinPubkey, frame);
         sendResponse({ success: true, url });
       } catch (err) {
