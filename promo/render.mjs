@@ -6,7 +6,8 @@
 // Needs the repo's devDependency playwright (npm install) and ffmpeg on PATH.
 import { chromium } from 'playwright';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -17,6 +18,7 @@ const shots = arg('shots');
 const out = resolve(arg('out', join(here, 'out', `smp-promo-${lang}.mp4`)));
 const url = pathToFileURL(join(here, 'index.html')).href + `?render=1&lang=${encodeURIComponent(lang)}`;
 
+const temp = mkdtempSync(join(tmpdir(), 'smp-promo-')); // the sound track on its way into the video
 const browser = await chromium.launch();
 const open = async () => {
   const page = await browser.newPage({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1 });
@@ -51,7 +53,7 @@ try {
     mkdirSync(dirname(out), { recursive: true });
 
     // sound: rendered in the page with the same code as the preview, loudness-normalised (two-pass loudnorm)
-    const wav = out.replace(/\.mp4$/, '') + '.wav';
+    const wav = join(temp, 'sound.wav');
     writeFileSync(wav, Buffer.from(await pages[0].evaluate(async () => { await P.audio.render(); return P.audio.wavBase64(); }), 'base64'));
     const probe = spawnSync('ffmpeg', ['-hide_banner', '-nostats', '-ss', String(from), '-to', String(to), '-i', wav,
       '-af', 'loudnorm=I=-14:TP=-2:LRA=11:print_format=json', '-f', 'null', '-'], { encoding: 'utf8' });
@@ -82,9 +84,9 @@ try {
     }));
     ff.stdin.end();
     await closed;
-    rmSync(wav);
     console.log(`${out}  (${n} frames, ${fps} fps, loudness ${m.input_i} → -14 LUFS)`);
   }
 } finally {
   await browser.close();
+  rmSync(temp, { recursive: true, force: true });
 }

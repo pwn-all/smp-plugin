@@ -15,7 +15,7 @@ effects are synthesised in the page from the scenes' own cues, so they stay in s
 | 8–12 | reveal | pixels assemble the lock: **Secure Messages Plugin**, a Chrome extension that keeps secrets out of chats |
 | 12–22 | 1 catch | secrets are detected while typing; Enter is held back; the real dialog; **Secure & Send** |
 | 22–30 | 2 encrypt | AES-256-GCM in the browser; the server gets ciphertext and returns a note ID; the key stays after `#` |
-| 30–36 | 3 sent | the chat stores `{SC:0001}` placeholders and a one-time link; history/search/backups keep no secret |
+| 30–36 | 3 sent | the chat stores `{SC:0001}` placeholders and a one-time link; history/search/backups keep a link that opens only once |
 | 36–44 | 4 read once | the recipient opens it, the note burns on the server, the same link opened again finds nothing |
 | 44–50 | sites | ten built-in sites; any other site via right-click → *Protect messages on this site (SMP)* |
 | 50–56 | outro | name, promise, free and open source, own SecNote server, GitHub address |
@@ -37,7 +37,7 @@ font to `fonts/` and `fonts/fonts.css`, otherwise the system font is used. Right
 
 ## Render
 
-Needs `npm install` in the repo root (Playwright 1.56.1, its Chromium) and `ffmpeg` on PATH.
+Needs `npm install` in the repo root (Playwright in the version pinned in `package.json`, its Chromium) and `ffmpeg` on PATH.
 
 ```
 node promo/render.mjs                      # → promo/out/smp-promo-en.mp4 (about 10 min on 8 cores)
