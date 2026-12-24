@@ -4,7 +4,8 @@
 // Custom sites and cover common composer designs found elsewhere.
 //
 // transport(text) runs in the page and is how the "app" sends the message; script mounts the
-// editor and wires the app's own Enter / button handling to window.__send(text).
+// editor and wires the app's own Enter / button handling to window.__send(text). A mock opens a menu
+// with window.__menu([label, action], …); `then` is what the user presses in it to send.
 
 const fetchJson = path => new Function('text',
   `return fetch(${JSON.stringify(path)}, { method: 'POST', headers: { 'content-type': 'application/json' },
@@ -18,7 +19,8 @@ const SERVICES = [
   {
     // Layout as app.slack.com renders it: formatting toolbar, the Quill editor next to Quill's
     // hidden clipboard contenteditable, and "Send now" (aria-disabled while empty) beside
-    // "Schedule for later", which opens a menu.
+    // "Schedule for later", which opens a menu. A sent message is edited (?edit) in an editor of its
+    // own, with "Save Changes" below it (slack.com/help, "Edit or delete messages").
     name: 'Slack (Quill composer, multipart XHR)',
     url: 'https://app.slack.com/client/T0001/C0001',
     body: `<div class="p-message_pane_input" data-qa="message_input_container"><div class="p-workspace__input" role="group" aria-label="composer">
@@ -45,7 +47,16 @@ const SERVICES = [
       sendBtn.onclick = () => { if (sendBtn.getAttribute('aria-disabled') !== 'true') __send(ed.getText()); };
       // Preferences → "When writing a message, press Enter to start a new line": Ctrl/Cmd+Enter sends.
       ed.root.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) __send(ed.getText()); }, true);
-      document.querySelector('[data-qa=texty_send_options_button]').onclick = () => { window.__opened = 'Schedule for later'; };`,
+      // Preferences → "When typing code with \`\`\`, Enter should not send the message": Shift+Enter does.
+      if (location.search.includes('codeShiftEnter')) ed.root.addEventListener('keydown', e => {
+        if (e.key === 'Enter' && e.shiftKey && ed.getText().includes('\`\`\`')) { e.preventDefault(); e.stopPropagation(); __send(ed.getText()); } }, true);
+      document.querySelector('[data-qa=texty_send_options_button]').onclick = () => __menu(['Tomorrow at 9:00 AM', () => __send(ed.getText())], ['Custom time', () => {}]);
+      if (location.search.includes('edit')) {
+        document.body.insertAdjacentHTML('afterbegin', '<div class="c-message__editor"><div id="edit"></div><div><button type="button" class="cancel">Cancel</button><button type="button" class="save">Save Changes</button></div></div>');
+        const edit = SMPEditors.quill(document.getElementById('edit'), { onEnter: () => __send(edit.getText()) });
+        Object.entries({ role: 'textbox', 'data-qa': 'texty_input' }).forEach(([k, v]) => edit.root.setAttribute(k, v));
+        document.querySelector('.c-message__editor .save').onclick = () => __send(edit.getText());
+      }`,
     editor: '.ql-editor',
     send: 'enter',
     transport: text => {
@@ -85,6 +96,8 @@ const SERVICES = [
     transport: fetchJson('/api/v9/channels/2000/messages'),
   },
   {
+    // As in tweb: the Send button in a box with a similar class name; a right-click on it opens the
+    // menu with the other ways to send, which lives in an overlay of its own; Alt+Enter sends too.
     name: 'Telegram Web K (contenteditable, MTProto worker)',
     url: 'https://web.telegram.org/k/#@durov',
     body: `<div class="chat-input-container"><div class="input-message-container"><div class="input-message-input" contenteditable="true" data-peer-id="777" dir="auto"></div></div>
@@ -96,6 +109,8 @@ const SERVICES = [
       const el = document.querySelector('.input-message-input');
       el.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); __send(el.innerText); } });
       document.querySelector('.btn-send').onclick = () => __send(el.innerText);
+      document.querySelector('.btn-send').oncontextmenu = e => { e.preventDefault();
+        __menu(['Send Without Sound', () => __send(el.innerText)], ['Schedule Message', () => __send(el.innerText)]); };
       const caption = document.querySelector('.popup-new-media .input-field-input');
       document.querySelector('.popup-new-media .btn-primary').onclick = () => __send(caption.innerText);`,
     editor: '.input-message-input',
@@ -105,6 +120,7 @@ const SERVICES = [
   {
     // Telegram Web A composes with ProseMirror (Tiptap). Its main Send button acts on click
     // (noFastClick); the attachment dialog's Send is a Button without it, which acts on mousedown.
+    // While a sent message is edited (?edit) it saves that: class "edit", label "Edit message".
     name: 'Telegram Web A (ProseMirror composer, MTProto worker)',
     url: 'https://web.telegram.org/a/#777',
     body: `<div id="LeftColumn"><input id="telegram-search-input" class="form-control" type="text" dir="auto" placeholder="Search" autocomplete="off"></div>
@@ -116,7 +132,10 @@ const SERVICES = [
       const attrs = { class: 'form-control allow-selection', role: 'textbox', dir: 'auto', translate: 'no' };
       const ed = SMPEditors.prosemirror(document.getElementById('pm'), { onEnter: () => __send(ed.getText()),
         attrs: { ...attrs, id: 'editable-message-text', 'aria-label': 'Message' } });
-      document.querySelector('.main-button').onclick = () => __send(ed.getText());
+      const main = document.querySelector('.main-button');
+      if (location.search.includes('edit')) { main.classList.replace('send', 'edit'); main.title = main.ariaLabel = 'Edit message'; }
+      main.onclick = () => __send(ed.getText());
+      main.oncontextmenu = e => { e.preventDefault(); if (main.matches('.send')) __menu(['Send Without Sound', () => __send(ed.getText())]); };
       const caption = SMPEditors.prosemirror(document.getElementById('pm-modal'), { onEnter: () => __send(caption.getText()),
         attrs: { ...attrs, id: 'editable-message-text-modal', 'aria-label': 'Add a caption...' } });
       document.querySelector('.AttachmentModal button').addEventListener('mousedown', e => { if (e.button === 0) __send(caption.getText()); });
@@ -133,7 +152,11 @@ const SERVICES = [
       <button data-tid="sendMessageCommands-send" aria-label="Send" title="Send (Enter)">Send</button></div>`,
     script: `const ed = await SMPEditors.ckeditor(document.getElementById('composer'), { onEnter: () => __send(ed.getText()) });
       ed.root.setAttribute('data-tid', 'ckeditor');
-      document.querySelector('[data-tid=sendMessageCommands-send]').onclick = () => __send(ed.getText());`,
+      const btn = document.querySelector('[data-tid=sendMessageCommands-send]');
+      // Editing a sent message ends with "Done" (support.microsoft.com, "Edit or delete a sent message").
+      if (location.search.includes('edit')) btn.outerHTML = '<button type="button" aria-label="Done" title="Done">✓</button>';
+      else btn.oncontextmenu = e => { e.preventDefault(); __menu(['Schedule send', () => __send(ed.getText())]); };
+      document.querySelector('[data-tid=chat-input] > button:last-child').onclick = () => __send(ed.getText());`,
     editor: '[data-tid=ckeditor]',
     send: '[data-tid=sendMessageCommands-send]',
     transport: text => fetch('/api/chatsvc/consumer/v1/users/ME/conversations/48:notes/messages', {
@@ -149,7 +172,10 @@ const SERVICES = [
     script: `window.__ws = new WebSocket('wss://web.whatsapp.com/ws/chat');
       await new Promise(r => window.__ws.addEventListener('open', r, { once: true }));
       const ed = SMPEditors.lexical(document.getElementById('composer'), { onEnter: () => __send(ed.getText()) });
-      document.querySelector('[data-testid=compose-btn-send]').onclick = () => __send(ed.getText());`,
+      const btn = document.querySelector('[data-testid=compose-btn-send]');
+      btn.onclick = () => __send(ed.getText());
+      // Editing a sent message ends with "Done" (faq.whatsapp.com, "How to edit messages").
+      if (location.search.includes('edit')) { btn.dataset.testid = 'edit-done'; btn.ariaLabel = 'Done'; btn.textContent = '✓'; }`,
     editor: '[data-testid=conversation-compose-box-input]',
     send: 'enter',
     manualResend: true,
@@ -161,11 +187,13 @@ const SERVICES = [
     body: `<div role="main"><div contenteditable="true" role="textbox" aria-label="To"></div>
       <input type="text" aria-label="Add a subject" maxlength="255">
       <div id="composer" aria-label="Message body" style="min-height:120px"></div>
-      <button title="Send" aria-label="Send">Send</button></div>`,
+      <div class="split"><button title="Send" aria-label="Send">Send</button><button aria-label="More send options" aria-haspopup="true" aria-expanded="false">⌄</button></div></div>`,
+    // Ctrl/Cmd+Enter, or Alt+S (support.microsoft.com, "Keyboard shortcuts in Outlook").
     script: `const ed = SMPEditors.rooster(document.getElementById('composer'));
       const send = () => __send(ed.getText());
-      document.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } });
-      document.querySelector('button[title=Send]').onclick = send;`,
+      document.addEventListener('keydown', e => { if ((e.key === 'Enter' && (e.ctrlKey || e.metaKey)) || (e.altKey && e.code === 'KeyS')) { e.preventDefault(); send(); } });
+      document.querySelector('button[title=Send]').onclick = send;
+      document.querySelector('.split [aria-haspopup]').onclick = () => __menu(['Schedule send', send]);`,
     editor: '#composer',
     newline: 'Enter',
     fields: [['[aria-label=To]', 'ops@corp.example'], ['[aria-label="Add a subject"]', 'staging access']],
@@ -200,6 +228,11 @@ const SERVICES = [
         btn.disabled = !model.trim();
       });
       const send = () => { if (!model.trim()) return; __send(model); ed.innerHTML = '<div><br></div>'; model = ''; btn.disabled = true; };
+      const later = document.querySelector('[jsname=ssKfee]');
+      later.disabled = false;
+      later.onclick = () => __menu(['Tomorrow morning', send]);
+      // Editing a sent message ends with "Update" (support.google.com/chat, "Edit or delete a message").
+      if (location.search.includes('edit')) { later.remove(); btn.removeAttribute('jsname'); btn.className = 'save'; btn.ariaLabel = ''; btn.textContent = 'Update'; }
       ed.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); send(); } });
       btn.addEventListener('click', send);`,
     editor: '.hj99tb.editable',
@@ -251,6 +284,8 @@ const SERVICES = [
     // mail.google.com compose window as Gmail renders it (no user data): To and Subject in one
     // <form>, the body in a table after it next to a hidden plain-text <textarea>, and goog.ui
     // buttons that act on mouseup after a mousedown on them, never on click. Built in: no custom rule.
+    // The arrow next to Send opens "Schedule send" (support.google.com/mail, "Schedule emails to
+    // send"); its last step is a dialog with a button of that name.
     name: 'Gmail compose, Send acts on mouseup',
     url: 'https://mail.google.com/mail/u/0/#inbox?compose=new',
     body: `<form role="search"><input name="q" placeholder="Search mail" aria-label="Search mail" aria-haspopup="true" autocomplete="off"></form>
@@ -276,7 +311,12 @@ const SERVICES = [
         el.addEventListener('keydown', e => { if (e.key === 'Enter') { e.stopPropagation(); action(); } });
         el.addEventListener('keyup', e => { if (e.key === ' ') action(); }); };
       gButton(document.querySelector('.aoO'), send);
-      gButton(document.querySelector('.hG'), () => { window.__opened = 'More send options'; });
+      const more = document.querySelector('.hG');
+      const openMenu = () => __menu(['Tomorrow morning', send], ['Pick date & time', () => {
+        document.body.insertAdjacentHTML('beforeend', '<div role="dialog" aria-label="Pick date & time" class="when"><input type="text" aria-label="Date"><button type="button">Schedule send</button></div>');
+        document.querySelector('.when button').onclick = send; }]);
+      gButton(more, openMenu);
+      more.addEventListener('keydown', e => { if (e.key === 'ArrowDown') openMenu(); });
       document.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } });
       document.querySelector('[name=q]').addEventListener('keydown', e => { if (e.key === 'Enter')
         fetch('/sync/u/0/i/bv', { method: 'POST', body: JSON.stringify({ q: e.target.value }) }); });`,
@@ -375,7 +415,8 @@ const SERVICES = [
       for (const type of ['keydown', 'keyup']) doc.addEventListener(type, e => frame.dispatchEvent(new KeyboardEvent(type, e)));
       const send = () => __send(ed.getText());
       document.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } });
-      document.querySelector('[data-testid="composer:send-button"]').onclick = send;`,
+      document.querySelector('[data-testid="composer:send-button"]').onclick = send;
+      document.querySelector('.composer-actions-secondary').onclick = () => __menu(['Tomorrow', send]);`,
     editorFrame: '[data-testid=rooster-iframe]',
     editor: '#rooster-editor',
     newline: 'Enter',
@@ -570,7 +611,8 @@ SERVICES.push(
   { ...page('Gmail compose'), name: 'Gmail compose in French: Send is "Envoyer"', url: 'https://mail.google.com/mail/u/1/#inbox?compose=new',
     body: page('Gmail compose').body.replaceAll('Send ‪', 'Envoyer ‪').replace('>Send</div>', '>Envoyer</div>') },
   { ...page('Outlook'), name: 'Outlook on the web in French: "Envoyer" is the only mark of Send', url: 'https://mail.contoso.com/fr/owa/',
-    body: page('Outlook').body.replace('<button title="Send" aria-label="Send">Send</button>', '<button title="Envoyer (Ctrl+Entrée)">Envoyer</button>'),
+    body: page('Outlook').body.replace('<button title="Send" aria-label="Send">Send</button>', '<button title="Envoyer (Ctrl+Entrée)">Envoyer</button>')
+      .replace('More send options', 'Plus d’options'),
     script: page('Outlook').script.replace('button[title=Send]', 'button[title^=Envoyer]'), send: 'button[title^=Envoyer]' },
   { ...page('Slack'), name: 'Slack: Ctrl+Enter sends (Enter starts a new line)', send: 'ctrl+enter' },
   { ...page('Telegram Web K'), name: 'Telegram Web K: Ctrl+Enter', send: 'ctrl+enter' },
@@ -578,6 +620,30 @@ SERVICES.push(
   { ...page('Proton Mail composer'), name: 'Proton Mail: Ctrl+Enter in the body (re-dispatched on the iframe)',
     fields: undefined, send: 'ctrl+enter' },
   { ...page('Custom: VK'), custom: undefined, name: 'Custom: VK Messenger: Send button (records voice while empty)', send: '[data-testid=vkme_composer_send]' },
+);
+// The other ways to send: a menu next to Send or on a right-click on it, keys, saving an edit.
+SERVICES.push(
+  { ...page('Slack'), name: 'Slack: "Schedule for later" menu', send: '[data-qa=texty_send_options_button]', then: '[role=menuitem]' },
+  { ...page('Slack'), name: 'Slack: editing a sent message, "Save Changes"', url: 'https://app.slack.com/client/T0001/C0001?edit',
+    editor: '#edit .ql-editor', send: '.c-message__editor .save' },
+  { ...page('Gmail compose'), name: 'Gmail compose: "More send options" menu', send: '.hG', then: '[role=menuitem]' },
+  { ...page('Gmail compose'), name: 'Gmail compose: "More send options" menu, opened with the arrow key', send: '.hG', sendKey: 'ArrowDown', then: '[role=menuitem]' },
+  { ...page('Google Chat'), name: 'Google Chat: "Schedule send" menu', send: '[jsname=ssKfee]', then: '[role=menuitem]' },
+  { ...page('Google Chat'), name: 'Google Chat: editing a sent message, "Update"', url: 'https://chat.google.com/app/chat/AAAAAAAAAAA?edit', send: '.save' },
+  { ...page('Proton Mail composer'), name: 'Proton Mail: menu with the scheduled sends', send: '.composer-actions-secondary', then: '[role=menuitem]' },
+  { ...page('Outlook'), name: 'Outlook on the web: "More send options" menu', send: '.split [aria-haspopup]', then: '[role=menuitem]' },
+  { ...page('Outlook on the web in French'), name: 'Outlook on the web in French: the menu next to Send, known by its place only', send: '.split [aria-haspopup]', then: '[role=menuitem]' },
+  { ...page('Outlook'), name: 'Outlook on the web: Alt+S in the body', fields: undefined, send: 'alt+s' },
+  { ...page('Outlook'), name: 'Outlook on the web: Alt+S in the Subject', send: 'alt+s' },
+  { ...page('Outlook'), name: 'Custom: Outlook on the web at outlook.office.com, Alt+S', url: 'https://outlook.office.com/mail/', send: 'alt+s',
+    custom: { pattern: '*://outlook.office.com/**', inputType: 'div', inputSelector: '' } },
+  { ...page('Telegram Web K'), name: 'Telegram Web K: Alt+Enter', send: 'alt+enter' },
+  { ...page('Telegram Web K'), name: 'Telegram Web K: right-click on Send, "Send Without Sound"', send: '.btn-send', button: 'right', then: '[role=menuitem]' },
+  { ...page('Telegram Web A'), name: 'Telegram Web A: right-click on Send, "Send Without Sound"', send: '.main-button', button: 'right', then: '[role=menuitem]' },
+  { ...page('Telegram Web A'), name: 'Telegram Web A: editing a sent message, the button', url: 'https://web.telegram.org/a/?edit#777', send: '.main-button' },
+  { ...page('Microsoft Teams'), name: 'Microsoft Teams: right-click on Send, "Schedule send"', button: 'right', then: '[role=menuitem]' },
+  { ...page('Microsoft Teams'), name: 'Microsoft Teams: editing a sent message, "Done"', url: 'https://teams.live.com/v2/?edit', send: '[aria-label=Done]' },
+  { ...page('WhatsApp'), name: 'WhatsApp Web: editing a sent message, "Done"', url: 'https://web.whatsapp.com/?edit', send: '[aria-label=Done]' },
 );
 
 // Sign-in and settings forms on protected sites. Their fields are for credentials, so what is typed

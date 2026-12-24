@@ -38,10 +38,10 @@
   // bridge.js marks the composer with data-secnote-sensitive="1" while it holds a secret.
   let lastFocusedEditor = null;
 
-  // Also Ctrl/Cmd+Enter: Slack and Telegram have a setting where only that sends. Not the Enter that
-  // picks an input-method candidate.
+  // Also Ctrl/Cmd+Enter: Slack and Telegram have a setting where only that sends. Telegram also sends on
+  // Alt+Enter. Not the Enter that picks an input-method candidate.
   function isSendEnter(event) {
-    return event.key === 'Enter' && !event.shiftKey && !event.altKey && !event.isComposing && event.keyCode !== 229;
+    return event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229;
   }
 
   // ─── Editor detection ──────────────────────────────────────────────────────
@@ -530,7 +530,7 @@
     editor.dispatchEvent(new CustomEvent('secnote-guard-send-blocked', {
       bubbles: true,
       composed: true,
-      detail: { click: event.type === 'click', ctrlKey: !!event.ctrlKey, metaKey: !!event.metaKey }
+      detail: { click: event.type === 'click', ctrlKey: !!event.ctrlKey, metaKey: !!event.metaKey, altKey: !!event.altKey }
     }));
   }
 
@@ -567,6 +567,8 @@
     '[data-tid="sendMessageCommands-send"]',
     '[data-tid*="send"][role="button"]',
     '.main-button.send',
+    '.main-button.schedule',
+    '.main-button.edit',
   ];
   const SEND_LABEL = /^[^\p{L}\d]*(?:(?:senden|absenden|versenden|verzenden|verstuur|versturen|envoyer|enviar|envia|invia|trimite|trimiteți|wyślij|odeslat|odoslať|pošalji|pošlji|küldés|lähetä|skicka|saada|sūtīt|nosūtīt|siųsti|gönder|надіслати|відправити|адправіць|изпрати|изпращане|пошаљи|испрати|αποστολή|שליחה|שלח|إرسال|ارسال|gửi|kirim|hantar|भेजें|পাঠান|அனுப்பு|გაგზავნა|ուղարկել)(?!\p{L})|отправить|送信|发送|發送|传送|傳送|보내기|전송|ส่ง)|(?:(?<!\p{L})(?:senden|absenden|versenden|verzenden|verstuur|versturen|envoyer|enviar|envia|invia|trimite|trimiteți|wyślij|odeslat|odoslať|pošalji|pošlji|küldés|lähetä|skicka|saada|sūtīt|nosūtīt|siųsti|gönder|надіслати|відправити|адправіць|изпрати|изпращане|пошаљи|испрати|αποστολή|שליחה|שלח|إرسال|ارسال|gửi|kirim|hantar|भेजें|পাঠান|அனுப்பு|გაგზავნა|ուղարկել)|отправить|送信|发送|發送|传送|傳送|보내기|전송|ส่ง)[^\p{L}]*$/u;
   const SEND_BTN_SELECTOR_COMBINED = SEND_BTN_SELECTORS.join(',');

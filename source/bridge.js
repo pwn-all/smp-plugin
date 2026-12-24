@@ -268,16 +268,31 @@ function isGuardedChatEditor(editor) {
     isWhatsAppEditor(editor);
 }
 
+// Outlook on the web also sends on Alt+S. By the key's place: with Option it types "ß" on a Mac.
+function isOutlookAltS(e) {
+  if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || !(e.code === 'KeyS' || /^s$/i.test(e.key))) return false;
+  return getActivePlatformRule()?.id === 'owa' ||
+    /(?:^|\.)outlook\.(?:office\.com|office365\.com|live\.com|cloud\.microsoft)$/.test((getContextUrl() || location).hostname);
+}
+
+// Slack can be set to send code with Shift+Enter (Enter starts a new line in it).
+function isInSlackCode(e) {
+  const editor = isSlackHost() && resolveEventEditor(e);
+  return !!editor && (getEditorText(editor).includes('```') || !!editor.querySelector('pre, code, [class*="code-block"]'));
+}
+
 function isSendKeyEvent(e) {
-  if (e.key !== 'Enter') return false;
+  if (e.key !== 'Enter' && !e.altKey) return false;
   if (e.isComposing || e.keyCode === 229) return false; // this Enter picks an input-method candidate
   const rule = getActivePlatformRule();
   if (!rule) return false;
+  if (e.key !== 'Enter') return isOutlookAltS(e);
 
   const mode = rule.sendMode;
 
-  // Slack and Telegram have a setting where Enter starts a line and Ctrl/Cmd+Enter sends.
-  if (mode === 'enter') return !e.shiftKey && !e.altKey;
+  // Slack and Telegram have a setting where Enter starts a line and Ctrl/Cmd+Enter sends; Telegram
+  // also sends on Alt+Enter.
+  if (mode === 'enter') return !e.shiftKey || isInSlackCode(e);
   if (mode === 'ctrl')  return e.ctrlKey || e.metaKey;
 
   // 'auto' — infer from element type (a key re-dispatched on an <iframe>: the editor focused in it)
@@ -594,7 +609,9 @@ const SEND_BTN_SELECTORS = [
   '.composer-send-button',
   '.aoO',                                     // Gmail
   '[jsname="GBTyxb"]',                        // Google Chat
-  '.main-button.send',                        // Telegram Web A
+  '.main-button.send',                        // Telegram Web A: a new message, one to schedule, an edited one
+  '.main-button.schedule',
+  '.main-button.edit',
 ];
 
 // "Send" at the start or the end of a label in other interface languages, for buttons known only by
@@ -632,7 +649,48 @@ function isSendButton(el) {
   return !!rule && !rule._builtin && /^(?:submit|post|reply|publish|comment)\b|^(?:опубликовать|ответить)/.test(label);
 }
 
+// Buttons that open the other ways to send ("Schedule send", "Send without sound"). What is in such a
+// menu is the app's own, in any language, so the question comes before it opens.
+const SEND_MENU_SELECTORS = [
+  '[data-qa="texty_send_options_button"]',              // Slack
+  '[jsname="ssKfee"]',                                  // Google Chat
+  '[data-testid="composer:scheduled-send:open-dropdown"]', // Proton Mail
+].join(',');
+const SEND_MENU_LABEL = /\bschedule (?:send|message|for later)\b|\bsend (?:options|later)\b/;
 const BUTTONS = 'button,[role="button"],[type="button"],[type="submit"]';
+
+function isSendMenu(el) {
+  const target = buttonOf(el);
+  if (!target?.matches?.(BUTTONS)) return false;
+  if (target.matches(SEND_MENU_SELECTORS)) return true;
+  if (!target.matches('[aria-haspopup]:not([aria-haspopup="false"]),[aria-expanded]')) return false;
+  if (SEND_MENU_LABEL.test(buttonLabel(target))) return true;
+  // A split button, whatever its label: Send and, right after it, what opens the menu.
+  for (let around = target.parentElement, i = 0; around && i < 3; around = around.parentElement, i++) {
+    const [first, second, more] = around.querySelectorAll(BUTTONS);
+    if (second) return !more && second === target && isSendButton(first);
+  }
+  return false;
+}
+
+// Saving an edited message sends it anew; forwarding one sends the note written to it. Only near the
+// field typed in last when that has no Send button, and not in a mail, where Save keeps a draft.
+const SAVE_LABEL = /^(?:save(?: changes)?|done|update|forward|share|сохранить|готово|обновить|переслать)(?!\s*\p{L})/u;
+
+function isSaveButton(el) {
+  const target = buttonOf(el);
+  const field = lastFocusedEditor;
+  if (!target?.matches?.(`${BUTTONS},a`) || !SAVE_LABEL.test(buttonLabel(target).trim())) return false;
+  if (!field?.isConnected || !isMessageField(field) || mailComposer(field) || findSendButtonNear(field)) return false;
+  const around = new Set();
+  for (let up = field; up && !isPageBody(up); up = parentOf(up)) around.add(up);
+  for (let up = target, i = 0; up && i < 8; up = parentOf(up), i++) {
+    if (around.has(up)) return true;
+    if (up.matches('dialog,[role="dialog"]')) return false;
+  }
+  return false;
+}
+
 // ─── State ────────────────────────────────────────────────────────────────────
 
 let settings          = null;  // cached settings
@@ -754,12 +812,14 @@ function focusEditor(editor) {
 
 const textOf = fields => fields.map(getEditorText).join('\n');
 
-function markNextUserSend({ editor, fields }) {
+function markNextUserSend({ editor, fields, menu }) {
   allowNextUserSend = {
     editor,
     fields,
     text: textOf(fields),
-    expiresAt: Date.now() + 15_000,
+    // In a menu the send is several presses away: "Schedule send", a day and a time.
+    menu,
+    expiresAt: Date.now() + (menu ? 300_000 : 15_000),
   };
   if (isGuardedChatEditor(editor)) {
     editor.dataset.secnoteAllowSendOnce = '1';
@@ -773,7 +833,7 @@ function isAllowedUserSend(editor, use) {
   const pass = allowNextUserSend;
   if (!pass || pass.editor !== editor) return false;
   const ok = Date.now() < pass.expiresAt && textOf(pass.fields) === pass.text;
-  if (ok && !use) return true;
+  if (ok && (!use || pass.menu)) return true;
   // The page-world interceptor holds its own one-time pass; a changed text withdraws it too.
   if (!ok) delete editor.dataset.secnoteAllowSendOnce;
   allowNextUserSend = null;
@@ -834,6 +894,18 @@ function pressButton(btn, op) {
 function replay(op, act) {
   replaying = op;
   try { act(); } finally { replaying = null; }
+}
+
+// Opens the menu the user wanted, who goes on in it.
+function openSendMenu(op) {
+  const { button, menu: { at }, kept, secured, editor, shorter } = op;
+  let opened = button.isConnected;
+  if (opened && !at) pressButton(button, op);
+  // Nobody took the event: this Send button has no menu.
+  if (opened && at) replay(op, () => { opened = !button.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, composed: true, view: window, button: 2, ...at })); });
+  if (kept.size) markNextUserSend(opened ? op : { ...op, menu: null });
+  showManualSendHint(editor, `${secured ? 'Secured.' : 'Not secured.'} ${
+    !opened ? 'Press Send again.' : 'Go on in the menu. If it did not open, press its button again.'}${shorter ?? ''}`);
 }
 
 // The whole keystroke: some composers send on keypress (React onKeyPress, chatscope) or check
@@ -921,8 +993,9 @@ function finishSend(op) {
       pressButton(button, op);
     // A synthetic key has isTrusted=false and some frameworks reject it; a button takes a click
     // from a script. But an Enter only starts a new line for some (Slack and Telegram have a
-    // setting): without a word from the user in the dialog, only the key itself is pressed again.
-    } else if ((op.asked || op.button || mailComposer(editor)) && pressSendNear(editor, op)) {
+    // setting): without a word from the user in the dialog, only the key itself is pressed again. The
+    // same goes for Shift+Enter, which is a new line for most.
+    } else if ((op.asked || op.button || mailComposer(editor)) && !keyEvent?.shiftKey && pressSendNear(editor, op)) {
       return;
     } else if (keyEvent) {
       pressEnter(op);
@@ -1344,7 +1417,7 @@ function disarmFallback(bundle) {
 }
 
 for (const type of ['keydown', 'pointerdown', 'click']) {
-  window.addEventListener(type, e => { if (fallback.length && (type !== 'keydown' || e.key === 'Enter')) armFallback(); }, true);
+  window.addEventListener(type, e => { if (fallback.length && (type !== 'keydown' || e.key === 'Enter' || e.altKey)) armFallback(); }, true);
 }
 
 // How a character of a value can look in the editor or in an HTML body the app sends.
@@ -2135,7 +2208,8 @@ function handleSendKeydown(e) {
   if (replaying || !isSendKeyEvent(e)) return;
   if (isBusy()) { hold(e); return; }
 
-  const modified = e.ctrlKey || e.metaKey;
+  const isEnter = e.key === 'Enter'; // Alt+S sends again with the Send button
+  const modified = e.ctrlKey || e.metaKey || !isEnter;
   const target = eventTarget(e);
   const field = resolveEventEditor(e);
   const editor = field || (modified ? mailFieldFor(target) : null);
@@ -2147,7 +2221,7 @@ function handleSendKeydown(e) {
   const form = editor.tagName === 'INPUT' && !mailComposer(editor) ? editor.form : null;
   const button = findSendButtonNear(editor);
   const op = newOperation({
-    editor, form, keyEvent: { ctrlKey: e.ctrlKey, metaKey: e.metaKey },
+    editor, form, keyEvent: isEnter ? { ctrlKey: e.ctrlKey, metaKey: e.metaKey, altKey: e.altKey, shiftKey: e.shiftKey } : null,
     byUser: isUsersOwn(e) && (!!field || !!mailComposer(editor)?.contains(target)),
     scopes: form ? [form] : button || modified ? composerScopes(editor, button) : [],
   });
@@ -2178,7 +2252,7 @@ function handlePageGuardSend(e) {
   updateDiscordEditorSensitivity(editor);
   const button = e.detail?.click ? findSendButtonNear(editor) : null;
   const op = newOperation({ editor, button, scopes: button ? composerScopes(editor, button) : [], byUser: isUsersOwn(e),
-    keyEvent: { ctrlKey: !!e.detail?.ctrlKey, metaKey: !!e.detail?.metaKey } });
+    keyEvent: { ctrlKey: !!e.detail?.ctrlKey, metaKey: !!e.detail?.metaKey, altKey: !!e.detail?.altKey } });
   const findings = composerFindings(op);
   if (findings.length) holdSend(op, findings);
   // The mark was of an older text (an app can change its field without an input event).
@@ -2196,25 +2270,30 @@ document.addEventListener('input', e => {
 // pointerup, all before the click. So every event of a press on a send button whose composer holds
 // a secret is held back, and the dialog opens on its click, where the replay picks up.
 // A <div role=button> (Gmail) handles Enter and Space itself, no click follows: there the key press
-// is the one that opens the dialog.
+// is the one that opens the dialog, as it is for a menu, which can open on a key also in a <button>.
+// A right-click or long press on Send opens a menu in Telegram and Teams: that is a press too.
 let lastUserPress = null; // { target, enter, at } of the user's last click or Enter
 
 function handleSendButtonPress(e) {
   if (replaying || isEventFromExtensionUi(e)) return;
   const isKey = e.type === 'keydown' || e.type === 'keyup';
+  const isTouch = e.type.startsWith('touch');
+  const isRightClick = e.type === 'contextmenu';
   const target = eventTarget(e);
-  if (isKey && ((e.key !== 'Enter' && e.key !== ' ') || !target?.closest || target.closest(`button,a[href],input,textarea,select,summary,${CONTENTEDITABLE}`))) {
+  if (!target?.closest) return;
+  const isMenu = (!isKey || /^(?:Enter| |ArrowDown|ArrowUp)$/.test(e.key)) && isSendMenu(target);
+  if (isKey && !isMenu && ((e.key !== 'Enter' && e.key !== ' ') || target.closest(`button,a[href],input,textarea,select,summary,${CONTENTEDITABLE}`))) {
     if (e.isTrusted && e.type === 'keydown' && e.key === 'Enter') lastUserPress = { target, enter: true, at: Date.now() };
     return;
   }
-  const opens = e.type === 'click' || e.type === 'keydown';
-  if (opens && e.isTrusted) lastUserPress = { target, enter: e.key === 'Enter', at: Date.now() };
-  if (!opens && !isKey && e.button !== 0) return;
-  if (pendingSend) {
-    if ((e.type === 'click' && modalHost) || isSendButton(target)) hold(e);
-    return;
-  }
-  if (!getActivePlatformRule() || !isSendButton(target)) return;
+  const opens = e.type === 'click' || e.type === 'keydown' || isRightClick;
+  if (opens && e.isTrusted && !isRightClick) lastUserPress = { target, enter: e.key === 'Enter', at: Date.now() };
+  if (!opens && !isKey && !isTouch && e.button !== 0) return;
+  // The click follows the touch only when that is not cancelled.
+  const holdPress = () => (isTouch ? e.stopImmediatePropagation() : hold(e));
+  const isPress = isSendButton(target) || (!isRightClick && (isMenu || isSaveButton(target)));
+  if (pendingSend && (isPress || (e.type === 'click' && modalHost)) && isBusy()) { holdPress(); return; }
+  if (!isPress || pendingSend || !getActivePlatformRule()) return;
 
   const button = buttonOf(target);
   // No composer next to the button: one in a same-origin child frame may hold the secret (it is
@@ -2226,14 +2305,15 @@ function handleSendButtonPress(e) {
   // After the dialog on Discord and WhatsApp: the user's own send (checked on every event of the
   // press, used up by its click).
   if (isAllowedUserSend(editor, opens)) return;
-  const op = newOperation({ editor, button, byUser: isUsersOwn(e), scopes: composerScopes(editor, button) });
+  const menu = isRightClick ? { at: { clientX: e.clientX, clientY: e.clientY } } : isMenu ? {} : null;
+  const op = newOperation({ editor, button, menu, byUser: isUsersOwn(e), scopes: composerScopes(editor, button) });
   const findings = composerFindings(op);
   if (findings.length === 0) return;
-  hold(e);
+  holdPress();
   if (opens) holdSend(op, findings);
 }
 
-for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'keydown', 'keyup']) {
+for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'contextmenu', 'touchstart', 'touchend', 'keydown', 'keyup']) {
   window.addEventListener(type, handleSendButtonPress, true);
 }
 
@@ -2260,8 +2340,8 @@ window.addEventListener('submit', e => {
   holdSend(op, findings);
 }, true);
 
-// "Send feedback", "Send invite": a Send of something else.
-const SENDS_ELSE = /\bsend\s+(?!(?:message|msg|now|reply|mail|e-?mail|comment|text|chat|prompt|question|to|as|via|with)\b)\p{L}/iu;
+// "Send feedback", "Send invite", "Schedule Send": not the Send of this message.
+const SENDS_ELSE = /\bschedule\b|\bsend\s+(?!(?:message|msg|now|reply|mail|e-?mail|comment|text|chat|prompt|question|to|as|via|with)\b)\p{L}/iu;
 
 // The Send button of the field's own composer: on the way up from the field, inside the dialog it is
 // in, labelled as nothing else, and with no other message field nearer to it.
@@ -2270,7 +2350,7 @@ function findSendButtonNear(editor) {
   for (let el = editor; el && !isPageBody(el); el = parentOf(el)) around.add(el);
   const isOurs = button => {
     const label = buttonLabel(buttonOf(button));
-    if (!isSendButton(button) || (label && (SENDS_ELSE.test(label) || !(/\bsend\b/.test(label) || SEND_LABEL.test(label))))) return false;
+    if (!isSendButton(button) || isSendMenu(button) || (label && (SENDS_ELSE.test(label) || !(/\bsend\b/.test(label) || SEND_LABEL.test(label))))) return false;
     for (let el = button; el && !around.has(el); el = parentOf(el)) if (editorsIn(el).some(isMessageField)) return false;
     return true;
   };

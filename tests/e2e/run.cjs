@@ -54,6 +54,17 @@ const sendTo = ${svc.transport.toString()};
 // What the app took from its editor, before the network fallback could patch the request.
 window.__model = [];
 window.__send = text => { window.__model.push(String(text)); return sendTo(String(text)); };
+window.__menu = (...entries) => {
+  document.querySelector('[role=menu]')?.remove();
+  const menu = document.body.appendChild(document.createElement('div'));
+  menu.setAttribute('role', 'menu');
+  for (const [label, act] of entries) {
+    const entry = menu.appendChild(document.createElement('div'));
+    entry.setAttribute('role', 'menuitem');
+    entry.textContent = label;
+    entry.onclick = () => { menu.remove(); act(); };
+  }
+};
 (async () => { ${svc.script} ; window.__ready = true; })().catch(e => { window.__error = String(e && e.stack || e); });
 </script></body></html>`;
 }
@@ -112,11 +123,11 @@ async function fillFields(page, svc) {
   }
 }
 
+const SEND_KEYS = { enter: 'Enter', 'ctrl+enter': 'Control+Enter', 'alt+enter': 'Alt+Enter', 'alt+s': 'Alt+s' };
 async function triggerSend(page, svc) {
   if (svc.sendKey) { await page.locator(svc.send).focus(); await page.keyboard.press(svc.sendKey); }
-  else if (svc.send === 'enter') await page.keyboard.press('Enter');
-  else if (svc.send === 'ctrl+enter') await page.keyboard.press('Control+Enter');
-  else await page.locator(svc.send).click();
+  else if (SEND_KEYS[svc.send]) await page.keyboard.press(SEND_KEYS[svc.send]);
+  else await page.locator(svc.send).click({ button: svc.button });
 }
 
 function sentSince(from, host) {
@@ -222,6 +233,10 @@ for (const svc of SERVICES.filter(only)) {
         await page.waitForTimeout(300);
         assert.equal(sentSince(before, host).length, 0, `${svc.name}: sent without the user's second Enter`);
         await triggerSend(page, svc);
+      }
+      if (svc.then) {
+        // The menu opens with the secured text; the user picks in it.
+        await page.locator(svc.then).first().click({ timeout: 30000 });
       }
       await waitForSent(before, host);
       const elapsed = Date.now() - started;
@@ -378,16 +393,14 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
 });
 
 // Search boxes send what is typed (looking up a leaked token is a search), and buttons next to the
-// composer that open a menu or dialog are not Send, even while the composer holds a secret.
+// composer that open another menu or dialog are not Send, even while the composer holds a secret.
 (only({ name: 'search' }) ? test : test.skip)('search boxes, menu buttons and links next to a composer never open the dialog', async () => {
   const query = `password: ${SECRETS.password}`;
   const cases = [
     ['Slack (Quill', 'app.slack.com', async page => {
       await typeInto(page, '.ql-editor', query);
-      await page.click('[aria-label="Schedule for later"]');
-      assert.equal(await page.evaluate(() => window.__opened), 'Schedule for later');
-      await assertNoDialog(page, 'Slack');
-      await page.keyboard.press('Escape');
+      await page.click('[aria-label=Attach]');
+      await page.click('[aria-label="Mention someone"]');
     }, 'none'],
     ['Discord (Slate', 'discord.com', async page => {
       await typeInto(page, '#composer [data-slate-editor]', query);
@@ -417,8 +430,6 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
     }],
     ['Gmail compose, Send', 'mail.google.com', async page => {
       await typeInto(page, '.Am.editable', query);
-      await page.click('[aria-label="More send options"]');
-      assert.equal(await page.evaluate(() => window.__opened), 'More send options');
       await typeInto(page, '[name=q]', query);
     }],
   ];
@@ -841,6 +852,61 @@ e2e('Slack: with "Enter starts a new line", replacing without asking does not se
       await page.close();
     }
   });
+});
+
+e2e('Slack: Shift+Enter in code asks, as Slack can be set to send with it; outside of code it is a new line', async () => {
+  const slack = service('Slack (');
+  const svc = { ...slack, url: `${slack.url}?codeShiftEnter` };
+  const { page } = await openService(svc);
+  try {
+    await typeMessage(page, svc, [LINES[1]]);
+    const before = sent.length;
+    await page.keyboard.press('Shift+Enter');
+    await assertNoDialog(page, 'a new line');
+    await page.keyboard.type('```', { delay: 0 });
+    await page.keyboard.press('Shift+Enter');
+    assert.match(assertNoRawSecrets('code', await secureAndWait(page, before, 'app.slack.com')), LINK_RE);
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('Outlook on the web: Option+S on a Mac, where it types another character, asks too', async () => {
+  const svc = service('Outlook on the web /owa/');
+  const { page } = await openService(svc);
+  try {
+    await typeMessage(page, svc, [LINES[1]]);
+    const before = sent.length;
+    await page.evaluate(sel => document.querySelector(sel).dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'ß', code: 'KeyS', altKey: true, bubbles: true, cancelable: true })), svc.editor);
+    assert.match(assertNoRawSecrets('option', await secureAndWait(page, before, 'mail.contoso.com')), LINK_RE);
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('Gmail compose: a scheduled mail sent as typed is asked for once, another text again', async () => {
+  const svc = service('Gmail compose, Send');
+  const { page } = await openService(svc);
+  try {
+    await typeMessage(page, svc, [LINES[1]]);
+    const before = sent.length;
+    await page.click('.hG');
+    await page.locator('#sendAsIsBtn').click({ timeout: 5000 });
+    assert.match(await hintText(page), /^Not secured\. Go on in the menu/);
+    await page.locator('[role=menuitem]', { hasText: 'Pick date' }).click({ timeout: 5000 });
+    await page.locator('.when input').fill('25 Dec');
+    await page.click('.when button');
+    assert.match(plainBody(await waitForSent(before, 'mail.google.com', 5000)), new RegExp(SECRETS.password));
+    assert.equal(await guardShadow(page), false);
+    await page.locator(svc.editor).click();
+    await page.keyboard.press('Control+End');
+    await page.keyboard.type(` and db password: ${SECRETS.dbPassword}`, { delay: 0 });
+    await page.click('.hG');
+    await page.locator('#secureBtn').waitFor({ timeout: 5000 });
+  } finally {
+    await page.close();
+  }
 });
 
 // ── A press that is held must not look like nothing happened ────────────────────────────────
@@ -2065,6 +2131,7 @@ for (const svc of SERVICES.filter(s => !s.fallbackOnly && only({ name: `encrypt 
       await fillFields(page, svc);
       const before = sent.length;
       await triggerSend(page, svc);
+      if (svc.then) await page.locator(svc.then).first().click();
       await waitForSent(before, host);
       await page.waitForTimeout(500); // catch duplicate sends
       const payloads = sentSince(before, host);
