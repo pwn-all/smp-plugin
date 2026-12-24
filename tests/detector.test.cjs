@@ -39,6 +39,36 @@ test('several secrets in one message are reported once each, in order', () => {
   assert.deepEqual(findSecrets(message).map(f => f.id), ['password', 'github_token', 'connection_string']);
 });
 
+test('GCP service account: the private key is the finding, not the JSON around it', () => {
+  const key = '-----BEGIN PRIV\x41TE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\\n-----END PRIV\x41TE KEY-----\\n';
+  const json = `{"type": "service_account", "project_id": "corp", "private_key_id": "0a1b2c", "private_key": "${key}", "client_email": "x@corp.example"}`;
+  const only = [...ctx.D.findSecrets(json, { enabledIds: ['gcp_service_account'] })];
+  assert.deepEqual(only.map(f => [f.id, f.value]), [['gcp_service_account', key]]);
+  const all = findSecrets(json);
+  assert.deepEqual(all.map(f => f.id), ['private_key']);
+  assert.ok(key.startsWith(all[0].value));
+});
+
+test('a pattern switched off does not hide the enabled patterns that match the same text', () => {
+  const message = 'password: gT7#kQ9!xZ2m';
+  const ids = off => [...ctx.D.findSecrets(message, { enabledIds: ['password', 'generic_kv', 'high_entropy_token'].filter(id => !off.includes(id)) })].map(f => [f.id, f.value]);
+  assert.deepEqual(ids([]), [['password', 'gT7#kQ9!xZ2m']]);
+  assert.deepEqual(ids(['password']), [['high_entropy_token', 'gT7#kQ9!xZ2m']]);
+  assert.deepEqual(ids(['password', 'high_entropy_token']), [['generic_kv', 'gT7#kQ9!xZ2m']]);
+  // A token in a link's query belongs to the high-entropy switch.
+  const link = 'https://api.corp.io/export?format=csv&api_key=Zk3mQ9xL2pV7rT4wN8sB';
+  assert.deepEqual([...ctx.D.findSecrets(link, { enabledIds: ['high_entropy_token'] })].map(f => f.id), ['inline_credential']);
+});
+
+test('secured text is not flagged again; a secret typed next to a placeholder is', () => {
+  for (const [message] of POSITIVE) {
+    let text = message;
+    findSecrets(message).reverse().forEach((f, i) => { text = `${text.slice(0, f.start)}{SC:000${i + 1}}${text.slice(f.end)}`; });
+    assert.deepEqual(findSecrets(text).map(f => [f.id, f.value]), [], JSON.stringify(text));
+  }
+  assert.equal(findSecrets('password: {SC:0001}Kx9-mQ2vLp7zT').length, 1);
+});
+
 // Seeded generator: the same strings on every run.
 function generator(seed) {
   const rnd = () => ((seed = (seed * 1103515245 + 12345) >>> 0) / 2 ** 32);
@@ -108,9 +138,11 @@ test('large and adversarial input is bounded', () => {
     'Label value\n'.repeat(25000),
     `password ${'x'.repeat(300000)}`,
     'Ab1!'.repeat(60000),
+    'PIN 4821\n'.repeat(25000),
+    `token=${')'.repeat(4000)}\n`.repeat(50),
   ]) {
     const started = Date.now();
     findSecrets(input);
-    assert.ok(Date.now() - started < 2000, `scan of ${input.length} chars took too long`);
+    assert.ok(Date.now() - started < 1000, `scan of ${input.length} chars took too long`);
   }
 });

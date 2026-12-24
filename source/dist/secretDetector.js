@@ -1,30 +1,5 @@
 "use strict";
 var SecNoteSecretDetector = (() => {
-  var __defProp = Object.defineProperty;
-  var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
-  var __getOwnPropNames = Object.getOwnPropertyNames;
-  var __hasOwnProp = Object.prototype.hasOwnProperty;
-  var __export = (target, all) => {
-    for (var name in all)
-      __defProp(target, name, { get: all[name], enumerable: true });
-  };
-  var __copyProps = (to, from, except, desc) => {
-    if (from && typeof from === "object" || typeof from === "function") {
-      for (let key of __getOwnPropNames(from))
-        if (!__hasOwnProp.call(to, key) && key !== except)
-          __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
-    }
-    return to;
-  };
-  var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
-
-  // src/security/secretDetector.ts
-  var secretDetector_exports = {};
-  __export(secretDetector_exports, {
-    findSecrets: () => findSecrets,
-    maskSecret: () => maskSecret,
-    shannonEntropy: () => shannonEntropy
-  });
   function shannonEntropy(value) {
     if (value.length === 0) return 0;
     const freq = {};
@@ -154,7 +129,7 @@ var SecNoteSecretDetector = (() => {
     return false;
   }
   function isUuidOrHash(value, keyName) {
-    const sensitiveKey = /token|secret|password|passwd|pwd|key/i.test(keyName);
+    const sensitiveKey = /token|secret|password|passwd|pwd|key|bearer|magic/i.test(keyName);
     if (sensitiveKey) return false;
     if (UUID_RE.test(value)) return true;
     if (SHA_RE.test(value)) return true;
@@ -221,6 +196,8 @@ var SecNoteSecretDetector = (() => {
   var CLOSING_BRACKET = { ")": "(", "]": "[", "}": "{" };
   function trimValueEnd(text, start, value) {
     let v = value;
+    const counts = {};
+    const count = (ch) => counts[ch] ??= v.split(ch).length - 1;
     const quote = text[start - 1];
     if (/["'`]/.test(quote ?? "") && v.length > 1 && v.endsWith(quote)) v = v.slice(0, -1);
     for (; ; ) {
@@ -228,13 +205,24 @@ var SecNoteSecretDetector = (() => {
         v = v.slice(0, -1);
         continue;
       }
-      const open = CLOSING_BRACKET[v.slice(-1)];
-      if (open && v.split(open).length < v.split(v.slice(-1)).length) {
+      const last = v.slice(-1);
+      const open = CLOSING_BRACKET[last];
+      if (open && count(open) < count(last)) {
+        counts[last]--;
         v = v.slice(0, -1);
         continue;
       }
       return v;
     }
+  }
+  function hasInnerSpace(value) {
+    return /\S\s+\S/.test(value);
+  }
+  // Letters only. A string of ten letters cannot reach 3.5 bits (log2(10) = 3.32), so a shorter one is
+  // held to 85% of its maximum if it has capitals inside, more than a name such as TypeScript has.
+  function looksRandomWord(value) {
+    const ent = shannonEntropy(value);
+    return ent >= 3.5 || /\p{Ll}\p{Lu}.*\p{Ll}\p{Lu}/u.test(value) && ent >= 0.85 * Math.log2(value.length);
   }
   // The word "password" in the languages people chat in. Words written with spaces stand alone;
   // CJK ones are written next to other characters.
@@ -257,10 +245,10 @@ var SecNoteSecretDetector = (() => {
       type: "GCP Service Account Key",
       severity: "critical",
       priority: 95,
-      regex: /("type"\s*:\s*"service_account"[\s\S]{0,500}?"private_key")/g,
+      regex: /"type"\s*:\s*"service_account"[\s\S]{0,500}?"private_key"\s*:\s*"([^"]{20,8192})/g,
       valueGroup: 1,
       baseConfidence: 0.97,
-      reason: "Google service account JSON fragment detected"
+      reason: "Private key of a Google service account JSON"
     },
     // ── TOTP / HOTP authenticator setup URI (otpauth://) ─────────────────────
     {
@@ -558,7 +546,8 @@ var SecNoteSecretDetector = (() => {
       validator(value) {
         const m = /^[^:]+:\/\/[^:@]*:([^@]+)@/.exec(value);
         if (m) {
-          const pass = decodeURIComponent(m[1] ?? "");
+          let pass = m[1] ?? "";
+          try { pass = decodeURIComponent(pass); } catch {} // a stray "%" in a password typed unescaped
           if (isPlaceholder(pass)) return false;
         }
         return true;
@@ -571,7 +560,7 @@ var SecNoteSecretDetector = (() => {
       type: "Git Clone URL with Embedded Credential",
       severity: "critical",
       priority: 86,
-      regex: /(https?:\/\/([A-Za-z0-9_\-.]{8,256})@(?:[A-Za-z0-9._-]+\.)+[A-Za-z]{2,}(?:\/[^\s"'`]*)?)/gi,
+      regex: /(https?:\/\/([A-Za-z0-9_\-.]{8,256})@(?:[A-Za-z0-9_-]+\.)+[A-Za-z]{2,}(?:\/[^\s"'`]*)?)/gi,
       valueGroup: 1,
       baseConfidence: 0.85,
       reason: "HTTPS URL with bare token before @ (git clone / CI token form)",
@@ -646,6 +635,18 @@ var SecNoteSecretDetector = (() => {
         return !/^\d+$/.test(value);
       }
     },
+    {
+      id: "cli_password_flag",
+      type: "CLI Password Flag",
+      severity: "high",
+      priority: 75,
+      // --password="two words", -p'two words', sshpass -p 'two words'
+      regex: /(?:--(?:password|passwd|pass)(?:=|[ \t]+)|(?:^|[\s;|&`(])-p|\bsshpass[ \t]+-p[ \t]*)(["'])((?:\\.|(?!\1)[^\\\r\n]){4,256})\1/gm,
+      valueGroup: 2,
+      baseConfidence: 0.8,
+      reason: "Quoted password with spaces on a command line",
+      validator: hasInnerSpace
+    },
     // ── Software license / product key in key=value context ─────────────────
     {
       id: "license_key",
@@ -696,8 +697,21 @@ var SecNoteSecretDetector = (() => {
       baseConfidence: 0.7,
       reason: "Password key/value assignment",
       validator(value) {
-        if (/^\p{L}+$/u.test(value)) return shannonEntropy(value) >= 3.5;
-        return true;
+        return !/^\p{L}+$/u.test(value) || looksRandomWord(value);
+      }
+    },
+    {
+      id: "password",
+      type: "Password",
+      severity: "high",
+      priority: 55,
+      // password: "two words", "the password is 'two words'": the unquoted rule stops at the space.
+      regex: new RegExp(String.raw`${PASSWORD_WORD}[^=:：\r\n]{0,80}?(?:[ \t]*[:=：][ \t]*|[ \t]+(?:is|was|lautet|ist|est|es|é|это)[ \t]+)(["'\x60])((?:\\.|(?!\1)[^\\\r\n]){4,256})\1`, "giu"),
+      valueGroup: 2,
+      baseConfidence: 0.7,
+      reason: "Quoted password with spaces",
+      validator(value) {
+        return hasInnerSpace(value) && !new RegExp(PASSWORD_WORD, "iu").test(value); // "Enter your password"
       }
     },
     {
@@ -951,8 +965,7 @@ var SecNoteSecretDetector = (() => {
   // a plain word only if it looks random (a word after "Код:" is usually a status, not a code).
   function isCredentialValueForLabel(value) {
     if (/^\d+$/.test(value)) return value.length <= 12 && !/^(\d)\1+$/.test(value);
-    if (/^\p{L}+$/u.test(value)) return shannonEntropy(value) >= 3.5;
-    return true;
+    return !/^\p{L}+$/u.test(value) || looksRandomWord(value);
   }
   // Under any label: shaped like a typed password.
   function isStrongCredentialValue(value) {
@@ -1039,9 +1052,11 @@ var SecNoteSecretDetector = (() => {
       return b.confidence - a.confidence;
     });
     const kept = [];
+    const taken = new Uint8Array(findings.reduce((max, f) => Math.max(max, f.end), 0));
     for (const f of sorted) {
-      const overlaps = kept.some((k) => f.start < k.end && f.end > k.start);
-      if (!overlaps) kept.push(f);
+      if (taken.subarray(f.start, f.end).includes(1)) continue;
+      taken.fill(1, f.start, f.end);
+      kept.push(f);
     }
     return kept.sort((a, b) => a.start - b.start);
   }
@@ -1191,6 +1206,7 @@ var SecNoteSecretDetector = (() => {
     }
     return findings;
   }
+  var PLACEHOLDER_RE = /\{SC:\d{4}\}/g;
   function findSecrets(input, options = {}) {
     const maxChars = options.maxInputChars ?? 25e4;
     const text = input.length > maxChars ? input.slice(0, maxChars) : input;
@@ -1275,7 +1291,16 @@ var SecNoteSecretDetector = (() => {
     for (const f of runStatisticalTier(text, options.statisticalTier)) {
       if (f.confidence >= minConf) raw.push(f);
     }
-    return resolveOverlaps(raw);
+    // Patterns the user switched off are dropped first: they must not hide an enabled one.
+    const on = options.enabledIds && new Set(options.enabledIds);
+    // Text secured before: "PIN: {SC:0001}" has four digits after PIN, "https://{SC:0001}@host" a credential.
+    const placeholders = [...text.matchAll(PLACEHOLDER_RE)];
+    return resolveOverlaps(raw.filter((f) => {
+      if (on && !on.has(f.id === "inline_credential" ? "high_entropy_token" : f.id)) return false;
+      if (placeholders.some((p) => p.index <= f.start && f.end <= p.index + p[0].length)) return false;
+      const rest = f.value.replace(PLACEHOLDER_RE, " ");
+      return rest === f.value || findSecrets(rest, options).length > 0;
+    }));
   }
-  return __toCommonJS(secretDetector_exports);
+  return { findSecrets, maskSecret, shannonEntropy };
 })();

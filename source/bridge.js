@@ -2,9 +2,6 @@
 
 // ─── Secret detection ─────────────────────────────────────────────────────────
 
-// Values already wrapped in {SC:…} are previously protected SecNote references.
-const ALREADY_PROTECTED_RE = /^\{SC:[^}]+\}$/;
-
 // Sensitivity label → Shannon entropy threshold mapping.
 const STAT_ENTROPY_MAP = { low: 4.0, medium: 3.5, high: 3.0 };
 
@@ -23,17 +20,7 @@ function findSecrets(text, enabledPatterns, statSettings) {
     minEntropyWithContext: Math.min(minEntropy, 3.0),
   };
 
-  return detector
-    .findSecrets(text, { maxInputChars: 250_000, statisticalTier })
-    .filter(s => {
-      if (!enabled) return true;
-      if (enabled.has(s.id)) return true;
-      // inline_credential findings are the URL query-param sub-type of high_entropy_token;
-      // surface them whenever the high_entropy_token pattern is toggled on.
-      if (s.id === 'inline_credential' && enabled.has('high_entropy_token')) return true;
-      return false;
-    })
-    .filter(s => !ALREADY_PROTECTED_RE.test(s.value));
+  return detector.findSecrets(text, { maxInputChars: 250_000, statisticalTier, enabledIds: enabled });
 }
 
 function maskValue(v) {

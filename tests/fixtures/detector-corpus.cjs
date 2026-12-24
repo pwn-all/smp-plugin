@@ -120,6 +120,21 @@ const POSITIVE = [
   ['Код из СМС: 552190', '552190', null],
   ['мой пароль от госуслуг Gos-Usl!2026', 'Gos-Usl!2026', null],
   ['ssh key passphrase: blue-Ocean-77!', 'blue-Ocean-77!', null],
+
+  // ── A stray % in a URL password, hex tokens, letters-only and quoted passwords ──────────────
+  ['db postgres://app:50%off!Pw@db.corp.io/x', 'postgres://app:50%off!Pw@db.corp.io/x', 'connection_string'],
+  ['Authorization: Bearer 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b', '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b', 'bearer'],
+  ['Authorization: Bearer 0b8f6d5e-3c1a-4e2b-9f7d-2a6c8e4b1d03', '0b8f6d5e-3c1a-4e2b-9f7d-2a6c8e4b1d03', 'bearer'],
+  ['https://app.corp.io/in?login_token=9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08',
+    '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08', 'magic_link'],
+  ['Пароль: kjHgfdSaPo', 'kjHgfdSaPo', 'password'],
+  ['Ключ: kjHgfdSaPo', 'kjHgfdSaPo', 'language_agnostic_credential'],
+  ['password: "Tr0ub4 dor&3x, blue"', 'Tr0ub4 dor&3x, blue', 'password'],
+  ["the wifi password is 'correct horse battery staple'", 'correct horse battery staple', 'password'],
+  ['DB_PASSWORD="two words\\"more"', 'two words\\"more', 'password'],
+  ['mysqldump --password="Dump 2026!x" prod', 'Dump 2026!x', 'cli_password_flag'],
+  ["sshpass -p 'Pr0d Ssh#2026' ssh deploy@10.0.0.5", 'Pr0d Ssh#2026', 'cli_password_flag'],
+  ["mysql -u root -p'S3cure Db!' prod", 'S3cure Db!', 'cli_password_flag'],
 ];
 
 const NEGATIVE = [
@@ -265,6 +280,11 @@ const NEGATIVE = [
   'The password field should be at least 12 characters',
   'pass me the charger please',
   'pinned message 1234',
+  'Ключ: МосБиржа',
+  'Code: TypeScript',
+  'Код: JavaScript',
+  'the password is required',
+  '{"password": "Enter your password"}',
 ];
 
 module.exports = { POSITIVE, NEGATIVE };

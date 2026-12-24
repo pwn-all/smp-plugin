@@ -39,6 +39,10 @@ test('CWE-1333 / CAPEC-492: no detector pattern backtracks super-linearly on hos
     const ms = Number(process.hrtime.bigint() - started) / 1e6;
     assert.ok(ms < 1500, `${JSON.stringify(unit)} × ${input.length} chars took ${ms.toFixed(0)} ms`);
   }
+  // Exponential in the host labels before: 40 of them never finished.
+  const started = process.hrtime.bigint();
+  findSecrets(`https://aaaaaaaa@${'a.'.repeat(40)}`);
+  assert.ok(Number(process.hrtime.bigint() - started) / 1e6 < 200, 'a credential URL with 40 host labels');
 });
 
 test('CWE-20: every finding points exactly at its value, in order, never overlapping (seeded fuzz)', () => {
