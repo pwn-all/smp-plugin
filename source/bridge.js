@@ -696,7 +696,8 @@ function isSaveButton(el) {
 let settings          = null;  // cached settings
 let lastFocusedEditor = null;  // last editor that had focus — fallback for button clicks
 let lastFocusAt       = 0;
-let allowNextUserSend = null;  // { editor, fields, text, expiresAt } — one real send after manual replay fallback
+let allowNextUserSend = null;  // { editor, fields, kept, text, expiresAt } — one real send after manual replay fallback
+let usedPass          = null;  // { kept, at } of the last one: a form's submit event can follow at once
 let replaying         = null;  // the held send being replayed: what was decided on goes through
 const pendingLexicalReplacements = new Map();
 const checkedSendEvents = new WeakSet();
@@ -824,10 +825,11 @@ function focusEditor(editor) {
 
 const textOf = fields => fields.map(getEditorText).join('\n');
 
-function markNextUserSend({ editor, fields, menu }) {
+function markNextUserSend({ editor, fields, kept, menu }) {
   allowNextUserSend = {
     editor,
     fields,
+    kept,
     text: textOf(fields),
     // In a menu the send is several presses away: "Schedule send", a day and a time.
     menu,
@@ -845,6 +847,7 @@ function isAllowedUserSend(editor, use) {
   const pass = allowNextUserSend;
   if (!pass || pass.editor !== editor) return false;
   const ok = Date.now() < pass.expiresAt && textOf(pass.fields) === pass.text;
+  if (ok && use) usedPass = { kept: pass.kept, at: Date.now() };
   if (ok && (!use || pass.menu)) return true;
   // The page-world interceptor holds its own one-time pass; a changed text withdraws it too.
   if (!ok) delete editor.dataset.secnoteAllowSendOnce;
@@ -2393,6 +2396,8 @@ window.addEventListener('submit', e => {
 
   // A form's fields go out together (a subject line can sit next to the message body).
   const fields = editorsIn(form);
+  // The press before this event has used the user's pass up, unless SMP does not know that button.
+  fields.some(field => isAllowedUserSend(field, true));
   const editor = pickBestEditor(fields.filter(ed => getEditorSecrets(ed).length)) || pickBestEditor(fields);
   if (!editor) return;
   // A submit event is trusted even when a script asked for it; the user's Enter in this form, or
@@ -2400,7 +2405,8 @@ window.addEventListener('submit', e => {
   const { target, enter, at } = lastUserPress || {};
   const button = target && buttonOf(target);
   const byUser = Date.now() - at < 1000 && (enter ? form.contains(target) : button.type === 'submit' && button.form === form);
-  const op = newOperation({ editor, form, submitter: e.submitter, scopes: [form], byUser, kept: new Set(replaying?.kept) });
+  const op = newOperation({ editor, form, submitter: e.submitter, scopes: [form], byUser,
+    kept: new Set(replaying?.kept ?? (Date.now() - usedPass?.at < 1000 ? usedPass.kept : [])) });
   const findings = composerFindings(op);
   if (!undecided(op, findings)) return;
   hold(e);

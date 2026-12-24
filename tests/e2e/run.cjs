@@ -1962,6 +1962,36 @@ e2e('options page: a custom site switched on again guards the tab that was open;
   }
 });
 
+e2e('Custom: after a scan "Send as-is" is asked for once, also when the app submits a form', async () => {
+  // A Send button, Enter, and a button SMP does not know, whose submit event is all there is to see.
+  for (const [label, send] of [['Send', page => page.click('button')], ['Send', page => page.locator('[name=message]').press('Enter')], ['Go', page => page.click('button')]]) {
+    await customPage('/form', TWO_FIELDS.replace('<button aria-label="Send">Send</button>', `<button>${label}</button>`), async page => {
+      const [title, message] = [page.locator('[name=title]'), page.locator('[name=message]')];
+      const scanAndDecide = async () => {
+        await message.focus();
+        assert.equal(await popupStatus('https://chat.corp.test/*', true), 'closed');
+        await page.bringToFront();
+        await page.locator('#sendAsIsBtn').click();
+        assert.equal(await hintText(page), 'Not secured. Press Send yourself.');
+      };
+      await title.fill('hello');
+      await message.fill(LINES[1]);
+      await scanAndDecide();
+      let before = sent.length;
+      await send(page);
+      assert.equal((await waitForSent(before, 'chat.corp.test', 3000))[0]?.body, `hello|${LINES[1]}`, label);
+      assert.equal(await guardShadow(page), false);
+      // Another secret in the form was not decided on.
+      await scanAndDecide();
+      await title.fill(`db password: ${SECRETS.dbPassword}`);
+      before = sent.length;
+      await send(page);
+      await page.locator('#cancelBtn').click({ timeout: 5000 });
+      assert.equal(sentSince(before, 'chat.corp.test').length, 0);
+    });
+  }
+});
+
 e2e('options: the popup on a page of which only frames are guarded, and Scan in the frame used last', async () => {
   const [first, second] = [service('Custom: Mattermost'), service('Custom: chat widget that sends on keypress')];
   const page = await context.newPage();
