@@ -191,15 +191,18 @@ var SecNoteSecretDetector = (() => {
     const parts = v.split(/[-_./:\\]+/).filter(Boolean);
     return parts.length >= 2 && parts.every((p) => WORD_PART_RE.test(p));
   }
-  // Sentence punctuation after a value ("…is Hunter2-Corp.", "(password: X)") and the closing
-  // quote of a quoted value are not part of the secret.
+  // Sentence punctuation after a value ("…is Hunter2-Corp.", "(password: X)") is not part of the
+  // secret. Between two quotes everything is, and nothing after the second one.
   var CLOSING_BRACKET = { ")": "(", "]": "[", "}": "{" };
   function trimValueEnd(text, start, value) {
     let v = value;
     const counts = {};
     const count = (ch) => counts[ch] ??= v.split(ch).length - 1;
-    const quote = text[start - 1];
-    if (/["'`]/.test(quote ?? "") && v.length > 1 && v.endsWith(quote)) v = v.slice(0, -1);
+    const quote = /(?:-u|--user)[ \t]+(["'`])[^\s:"'`]{0,80}:$|(["'`])$/.exec(text.slice(Math.max(0, start - 100), start))?.slice(1).find(Boolean);
+    if (quote) {
+      const close = (v + (text[start + v.length] ?? "")).replace(/\\./g, "..").indexOf(quote, 1);
+      if (close > 0) return v.slice(0, close);
+    }
     for (; ; ) {
       if (v.length > 4 && /[.,;:]$/.test(v)) {
         v = v.slice(0, -1);
@@ -640,8 +643,8 @@ var SecNoteSecretDetector = (() => {
       type: "CLI Password Flag",
       severity: "high",
       priority: 75,
-      // --password="two words", -p'two words', sshpass -p 'two words', curl -u "user:two words"
-      regex: /(?:--(?:password|passwd|pass)(?:=|[ \t]+)|(?:^|[\s;|&`(])-p|\bsshpass[ \t]+-p[ \t]*|\bcurl\b[^\r\n]{0,400}?[ \t](?:-u|--user)[ \t]+(?=["'][^\s:"']+:))(["'])(?:(?<=[ \t](?:-u|--user)[ \t]+["'])[^\s:"']+:)?((?:\\.|(?!\1)[^\\\r\n]){4,256})\1/gm,
+      // --password="two words", -p'two words', sshpass -p 'two words', redis-cli -a 'two words', curl -u "user:two words"
+      regex: /(?:--(?:password|passwd|pass)(?:=|[ \t]+)|(?:^|[\s;|&`(])-p|\bsshpass[ \t]+-p[ \t]*|\bredis-cli\b[^\r\n]{0,200}?[ \t]-a[ \t]+|\bcurl\b[^\r\n]{0,400}?[ \t](?:-u|--user)[ \t]+(?=["'][^\s:"']+:))(["'])(?:(?<=[ \t](?:-u|--user)[ \t]+["'])[^\s:"']+:)?((?:\\.|(?!\1)[^\\\r\n]){4,256})\1/gm,
       valueGroup: 2,
       baseConfidence: 0.8,
       reason: "Quoted password with spaces on a command line",
