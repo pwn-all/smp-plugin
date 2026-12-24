@@ -1024,8 +1024,9 @@ e2e('Discord: the app\'s own drafts are left alone', async () => {
     await page.waitForTimeout(300);
     // Within the re-send window the user adds another password and clicks Send.
     await page.locator(svc.editor).click();
-    await page.keyboard.press('End');
-    await page.keyboard.type(` db ${SECRETS.dbPassword}x`, { delay: 0 });
+    // End would stop where the link wraps, at a "-" in its key: the password would run into the rest of it.
+    await page.keyboard.press('Control+End');
+    await page.keyboard.type(` db password: ${SECRETS.dbPassword}x`, { delay: 0 });
     const before = sent.length;
     await page.locator('[data-testid=compose-btn-send]').click();
     await page.locator('#secureBtn').waitFor({ timeout: 5000 });
