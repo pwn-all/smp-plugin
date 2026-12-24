@@ -182,6 +182,59 @@ test('fallback: whom a message is for is no copy of a secret', async () => {
   assert.equal((await send('sunshine26', 'sunshine26@corp.example', '', 'sunshine26@corp.example')).message, `{SC:0001}@corp.example${footer()}`);
 });
 
+test('fallback: JSON behind a short word, or one after the other, stays readable for the server', async () => {
+  const key = '-----BEGIN KEY-----\na"b\\c+d\n-----END KEY-----';
+  const { window, out, post, arm } = page();
+  const send = text => { new window.WebSocket('wss://ws.app.chat.test/').send(text); return out.at(-1); };
+  for (const [secret, count] of [['Kx9-mQ2vLp7zT', 1], [key, 2]]) {
+    arm([secret]);
+    const message = JSON.stringify({ text: `key: ${secret}`, n: 1 });
+    const secured = JSON.stringify({ text: `key: {SC:0001}${footer()}`, n: 1 });
+    const inString = text => JSON.stringify([text]);
+    for (const [name, frame, want] of [
+      ['Socket.IO', `42["msg",${message}]`, `42["msg",${secured}]`],
+      ['Socket.IO, a namespace and an answer wanted', `42/admin,17["msg",${message}]`, `42/admin,17["msg",${secured}]`],
+      ['Socket.IO, a file with it', `451-["msg",${message},{"_placeholder":true,"num":0}]`, `451-["msg",${secured},{"_placeholder":true,"num":0}]`],
+      ['Socket.IO, two packets', `42["typing"]\x1e42["msg",${message}]`, `42["typing"]\x1e42["msg",${secured}]`],
+      ['SockJS', `a${inString(message)}`, `a${inString(secured)}`],
+      ['SignalR', `{"type":6}\x1e${message}\x1e`, `{"type":6}\x1e${secured}\x1e`],
+      ['line by line', `{"type":6}\n${message}\n`, `{"type":6}\n${secured}\n`],
+    ]) {
+      assert.equal(send(frame), want, `${name}, ${count}`);
+      assert.equal(await post(frame), want, `${name} in a request`);
+    }
+  }
+});
+
+test('fallback: a frame that says how long it is says so again; what the user wrote is no frame', () => {
+  const { window, out } = page(['Kx9-mQ2vLp7zT']);
+  const send = text => { new window.WebSocket('wss://ws.app.chat.test/').send(text); return out.at(-1); };
+  const packet = secret => `42["msg","café",{"text":"${secret}"}]`;
+  const secured = packet(`{SC:0001}${footer().replace('\n', '\\n')}`);
+  const count = text => `${text.length}:${text}`;
+  assert.equal(send(count(packet('Kx9-mQ2vLp7zT'))), count(secured), 'Socket.IO 2');
+  assert.equal(send(`1:2${count(packet('Kx9-mQ2vLp7zT'))}1:3`), `1:2${count(secured)}1:3`, 'three packets');
+  const stomp = text => `SEND\ndestination:/app/chat\ncontent-length:${Buffer.byteLength(text)}\n\n${text}\0`;
+  for (const [raw, want] of [
+    ['{"text":"café Kx9-mQ2vLp7zT"}', `{"text":"café {SC:0001}${footer().replace('\n', '\\n')}"}`],
+    ['café Kx9-mQ2vLp7zT', `café {SC:0001}${footer()}`],
+  ]) {
+    assert.equal(send(stomp(raw)), stomp(want), 'STOMP');
+    assert.equal(send(JSON.stringify([stomp(raw)])), JSON.stringify([stomp(want)]), 'STOMP over SockJS');
+  }
+  for (const [text, want] of [
+    ['12:30 Kx9-mQ2vLp7zT', '12:30 {SC:0001}'],
+    ['99:30 Kx9-mQ2vLp7zT', '99:30 {SC:0001}'],
+    ['Kx9-mQ2vLp7zT[1]', '{SC:0001}[1]'],
+    ['use this:\n{"password":"Kx9-mQ2vLp7zT"}', 'use this:\n{"password":"{SC:0001}"}'],
+    ['config = {"password":"Kx9-mQ2vLp7zT"}', 'config = {"password":"{SC:0001}"}'],
+  ]) assert.equal(send(text), want + footer());
+  // A message that is a string in JSON: the link goes under it, whatever it looks like.
+  for (const text of ['config={"password":"Kx9-mQ2vLp7zT"}', '{"a":1}\n{"password":"Kx9-mQ2vLp7zT"}']) {
+    assert.deepEqual(JSON.parse(send(JSON.stringify({ text }))), { text: text.replace('Kx9-mQ2vLp7zT', '{SC:0001}') + footer() });
+  }
+});
+
 test('fallback: the link goes to the site itself only, once, also next to an older one', async () => {
   const { post, window, out } = page(['Kx9-mQ2vLp7zT']);
   const text = 'password: Kx9-mQ2vLp7zT';

@@ -699,21 +699,57 @@
     return out;
   }
 
-  // Everything but the text with a secret keeps its bytes: ids beyond 2^53 and the order of keys
-  // would not survive parsing and writing the whole body again.
-  function protectBody(body, withLink) {
-    if (/^\s*[[{"]/.test(body)) {
-      try {
-        JSON.parse(body);
-        return body.replace(/("(?:[^"\\]+|\\.)*")(\s*:)?/g, (all, literal, colon) => {
-          if (colon) return all; // a key
-          const value = JSON.parse(literal);
-          const next = protectBody(value, withLink); // JSON in a JSON string too (Slack, Google Chat)
-          return next === value ? literal : JSON.stringify(next);
-        });
-      } catch {}
+  function isJson(text) {
+    try { JSON.parse(text); return true; } catch { return false; }
+  }
+
+  // JSON behind a short word, also one after the other: the frames of Socket.IO (42["msg",…]), SockJS
+  // (a["…"]) and SignalR, or JSON line by line. null when the text is anything else.
+  function protectFrames(body, withLink) {
+    let out = '';
+    for (const part of body.split(/(\x1e|\r?\n)/)) {
+      const [, word, json] = part.match(/^([^\s"[\]{}]{0,200})([[{][^]*)$/) || [];
+      if (/^[\s\x1e]*$/.test(part)) out += part;
+      else if (json && isJson(json) && protectText(word) === word) out += word + protectBody(json, withLink);
+      else return null;
     }
-    return protectText(body, withLink);
+    return out;
+  }
+
+  // Frames that say how long they are, which a server refuses once that is wrong: STOMP, closed by a
+  // NUL, and Socket.IO 2 by polling (34:42["msg",…], several in a row). null when the text is neither.
+  function protectCounted(body, withLink, whole) {
+    const nul = body.indexOf('\0');
+    if (nul !== -1 && !body.slice(nul + 1).trim()) {
+      const [head] = body.match(/^[^\0]*?\r?\n\r?\n/) || [''];
+      const text = body.slice(head.length, nul);
+      const next = protectBody(text, withLink, true);
+      return next === text ? body : head.replace(/^(content-length:)\d+/m, `$1${new Blob([next]).size}`) + next + body.slice(nul);
+    }
+    let out = '';
+    for (let at = 0; at < body.length;) {
+      const [count, size] = (whole && body.slice(at, at + 8).match(/^(\d{1,7}):/)) || [];
+      const packet = count && body.substr(at + count.length, Number(size));
+      if (packet?.length !== Number(size)) return null;
+      const next = protectBody(packet, withLink, true);
+      out += next === packet ? count + packet : `${next.length}:${next}`;
+      at += count.length + packet.length;
+    }
+    return out;
+  }
+
+  // Everything but the text with a secret keeps its bytes: ids beyond 2^53 and the order of keys
+  // would not survive parsing and writing the whole body again. `whole`: all that is sent, not a text in it.
+  function protectBody(body, withLink, whole = false) {
+    if (/^\s*[[{"]/.test(body) && isJson(body)) {
+      return body.replace(/("(?:[^"\\]+|\\.)*")(\s*:)?/g, (all, literal, colon) => {
+        if (colon) return all; // a key
+        const value = JSON.parse(literal);
+        const next = protectBody(value, withLink); // JSON in a JSON string too (Slack, Google Chat)
+        return next === value ? literal : JSON.stringify(next);
+      });
+    }
+    return protectCounted(body, withLink, whole) ?? (whole ? protectFrames(body, withLink) : null) ?? protectText(body, withLink);
   }
 
   // A form sent as a string, by its content type; without one, a string that can hardly be anything else.
@@ -739,9 +775,10 @@
 
   // Messages to workers and ports, and form bodies. Returns the value itself when nothing in it changed.
   // shortcut: bytes (Blob, ArrayBuffer) are not looked into, their format is the app's own.
-  function protectValue(value, withLink, seen = new Map()) {
-    if (typeof value === 'string') return protectBody(value, withLink);
+  function protectValue(value, withLink, seen) {
+    if (typeof value === 'string') return protectBody(value, withLink, !seen);
     if (!value || typeof value !== 'object' || value instanceof Node || value instanceof Window || ArrayBuffer.isView(value)) return value;
+    seen ??= new Map();
     if (seen.has(value)) return seen.get(value);
 
     let entries, copy, put;
