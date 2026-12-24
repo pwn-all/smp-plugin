@@ -621,6 +621,7 @@ const FORM_PAGES = [
       <input type="password" name="pw"><button type="button" id="showPw" aria-label="Show password">show</button>
       <input type="text" name="api_key" placeholder="API key">
       <label for="webhookSigningSecret">Webhook signing secret</label><input type="text" name="wh" id="webhookSigningSecret">
+      <label>Access token <input type="text" name="k1"></label><input type="text" role="textbox" name="k2" aria-label="API key">
       <input type="text" name="code" inputmode="numeric" autocomplete="one-time-code">
       <input type="text" name="note" placeholder="Note for the team"><button type="submit">Save</button></form>`,
     script: `const form = document.getElementById('settings');

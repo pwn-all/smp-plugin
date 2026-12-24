@@ -361,7 +361,7 @@ function isPersonalInfoField(el) {
   // being combobox selectors, so skip all ARIA widget checks for them.
   // Their aria-label / placeholder carry channel and contact names ("Message #auth",
   // "Message #login-issues"), so only developer-set attributes are checked.
-  if (tag === 'TEXTAREA' || el.isContentEditable || role === 'textbox') {
+  if (tag !== 'INPUT' && (tag === 'TEXTAREA' || el.isContentEditable || role === 'textbox')) {
     // Search boxes built on rich editors: Discord's server search is a Slate combobox labelled
     // "Search Server". A composer with autocomplete can be a combobox too (HuggingChat).
     if (role === 'searchbox') return true;
@@ -385,10 +385,10 @@ function isPersonalInfoField(el) {
   // Explicit autocomplete hints that identify security / personal-info fields
   const ac = (el.getAttribute('autocomplete') || '').toLowerCase().trim();
   if (/^(?:one-time-code|current-password|new-password|cc-number|cc-exp|cc-csc|cc-name|cc-type|cc-exp-month|cc-exp-year|bday|bday-day|bday-month|bday-year|tel|tel-country-code|tel-national|tel-area-code|tel-local)$/.test(ac)) return true;
-  // Attribute-based heuristic: name, id, autocomplete, placeholder, aria-label
+  // Heuristic: name, id, autocomplete, placeholder, aria-label and the field's <label>
   const hay = [el.name, el.id, el.getAttribute('autocomplete'),
                 el.getAttribute('placeholder'), el.getAttribute('aria-label'),
-                el.getAttribute('data-testid')].filter(Boolean).join(' ');
+                el.getAttribute('data-testid'), ...[...(el.labels || [])].map(l => l.textContent.trim().slice(0, 80))].filter(Boolean).join(' ');
   // api_key, notsearch_password, webhookSecret → separate words for \b.
   return PERSONAL_INFO_RE.test(hay) ||
     CREDENTIAL_FIELD_RE.test(hay.replace(/([a-z\d])([A-Z])/g, '$1 $2').replace(/_/g, ' '));

@@ -347,13 +347,15 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
     await typeInto(page, '[name=code]', CREDENTIALS.code);
     await typeInto(page, '[name=api_key]', CREDENTIALS.apiKey);
     await typeInto(page, '#webhookSigningSecret', CREDENTIALS.webhook);
+    await typeInto(page, '[name=k1]', CREDENTIALS.apiKey);
+    await typeInto(page, '[name=k2]', CREDENTIALS.apiKey);
     let before = sent.length;
     await page.keyboard.press('Enter');
     const saved = await waitForSent(before, host, 5000);
     await assertNoDialog(page, svc.name);
     const fields = Object.fromEntries(new URLSearchParams(saved[0]?.body ?? ''));
     assert.deepEqual(fields, { email: CREDENTIALS.email, phone: CREDENTIALS.phone, pw: SECRETS.password,
-      api_key: CREDENTIALS.apiKey, wh: CREDENTIALS.webhook, code: CREDENTIALS.code, note: '' });
+      api_key: CREDENTIALS.apiKey, wh: CREDENTIALS.webhook, k1: CREDENTIALS.apiKey, k2: CREDENTIALS.apiKey, code: CREDENTIALS.code, note: '' });
 
     // The free-text field of the same form is guarded.
     await typeInto(page, '[name=note]', `rotate the db, temporary password: ${SECRETS.dbPassword}`);
