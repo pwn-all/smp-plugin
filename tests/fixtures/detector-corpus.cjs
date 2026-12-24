@@ -32,6 +32,7 @@ const POSITIVE = [
   ["sshpass -p 'Pr0d-Ssh#2026' ssh deploy@10.0.0.5", 'Pr0d-Ssh#2026', 'cli_password_flag'],
   ['redis-cli -h cache.internal -a R3dis-Pa55x ping', 'R3dis-Pa55x', 'cli_password_flag'],
   ['curl -u admin:Adm1n-P4ss! https://api.corp.io/v1/users', 'Adm1n-P4ss!', 'cli_password_flag'],
+  ['curl -u "admin:correct horse battery 7" https://api.corp.io/v1/users', 'correct horse battery 7', 'cli_password_flag'],
   ['ssh deploy@10.20.30.40:Tr0ub4dor&3x', 'Tr0ub4dor&3x', 'ssh_inline_cred'],
 
   // ── URLs with credentials ───────────────────────────────────────────────────

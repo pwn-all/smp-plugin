@@ -640,8 +640,8 @@ var SecNoteSecretDetector = (() => {
       type: "CLI Password Flag",
       severity: "high",
       priority: 75,
-      // --password="two words", -p'two words', sshpass -p 'two words'
-      regex: /(?:--(?:password|passwd|pass)(?:=|[ \t]+)|(?:^|[\s;|&`(])-p|\bsshpass[ \t]+-p[ \t]*)(["'])((?:\\.|(?!\1)[^\\\r\n]){4,256})\1/gm,
+      // --password="two words", -p'two words', sshpass -p 'two words', curl -u "user:two words"
+      regex: /(?:--(?:password|passwd|pass)(?:=|[ \t]+)|(?:^|[\s;|&`(])-p|\bsshpass[ \t]+-p[ \t]*|\bcurl\b[^\r\n]{0,400}?[ \t](?:-u|--user)[ \t]+(?=["'][^\s:"']+:))(["'])(?:(?<=[ \t](?:-u|--user)[ \t]+["'])[^\s:"']+:)?((?:\\.|(?!\1)[^\\\r\n]){4,256})\1/gm,
       valueGroup: 2,
       baseConfidence: 0.8,
       reason: "Quoted password with spaces on a command line",
