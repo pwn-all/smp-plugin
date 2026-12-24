@@ -87,8 +87,8 @@ const SERVICES = [
   {
     name: 'Telegram Web K (contenteditable, MTProto worker)',
     url: 'https://web.telegram.org/k/#@durov',
-    body: `<div class="input-message-container"><div class="input-message-input" contenteditable="true" data-peer-id="777" dir="auto"></div></div>
-      <button class="btn-icon btn-send" aria-label="Send">Send</button>
+    body: `<div class="chat-input-container"><div class="input-message-container"><div class="input-message-input" contenteditable="true" data-peer-id="777" dir="auto"></div></div>
+      <div class="btn-send-container"><button class="btn-icon btn-send" aria-label="Send">Send</button></div></div>
       <div class="popup popup-send-photo popup-new-media active"><div class="popup-header"><span class="popup-title">Send Photo</span>
         <button class="btn-primary btn-color-primary">Send</button></div>
         <div class="input-field"><div class="input-field-input" contenteditable="true" role="textbox" aria-multiline="true"></div></div></div>`,
@@ -354,8 +354,9 @@ const SERVICES = [
   },
   {
     // Proton Mail (mail.proton.me) composer as its open-source WebClients renders it: RoosterJS in
-    // a sandboxed iframe without src, driven by the page; Send outside the frame; the frame's key
-    // events re-dispatched on the <iframe> element (useBubbleIframeEvents) for Ctrl+Enter.
+    // a sandboxed iframe without src, driven by the page; Send outside the frame, in a group with the
+    // button for the scheduled sends (ComposerSendButton); the frame's key events re-dispatched on
+    // the <iframe> element (useBubbleIframeEvents) for Ctrl+Enter.
     name: 'Proton Mail composer (RoosterJS in a sandboxed iframe)',
     url: 'https://mail.proton.me/u/0/inbox',
     body: `<div class="composer" data-testid="composer">
@@ -363,7 +364,10 @@ const SERVICES = [
       <input id="subject-composer-1" data-testid="composer:subject" placeholder="Subject" autocomplete="off">
       <div class="editor-wrapper"><iframe title="Email composer" data-testid="rooster-iframe" style="width:600px;height:200px"
         sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"></iframe></div>
-      <button type="button" class="button button-solid-norm composer-send-button" data-testid="composer:send-button">Send</button></div>`,
+      <div class="button-group" data-testid="composer:send-actions">
+        <button type="button" class="button button-solid-norm composer-send-button" data-testid="composer:send-button">Send</button>
+        <button type="button" class="button composer-actions-secondary" data-testid="composer:scheduled-send:open-dropdown" title="Open actions dropdown"
+          aria-expanded="false">⌄</button></div></div>`,
     script: `const frame = document.querySelector('[data-testid=rooster-iframe]');
       const doc = frame.contentDocument;
       doc.body.innerHTML = '<div id="rooster-editor" style="min-height:150px"></div>';

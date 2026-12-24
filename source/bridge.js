@@ -632,6 +632,7 @@ function isSendButton(el) {
   return !!rule && !rule._builtin && /^(?:submit|post|reply|publish|comment)\b|^(?:опубликовать|ответить)/.test(label);
 }
 
+const BUTTONS = 'button,[role="button"],[type="button"],[type="submit"]';
 // ─── State ────────────────────────────────────────────────────────────────────
 
 let settings          = null;  // cached settings
@@ -2233,7 +2234,9 @@ function findSendButtonNear(editor) {
     return true;
   };
   for (const el of [...around].slice(1, 21)) {
-    const button = [...el.querySelectorAll(SEND_BTN_SELECTORS.join(','))].find(isOurs);
+    const found = [...el.querySelectorAll(SEND_BTN_SELECTORS.join(','))];
+    // Not the box around it, which can carry a similar name (Telegram Web K, Proton Mail).
+    const button = found.find(b => b.matches(`${BUTTONS},a`) && isOurs(b)) || found.find(isOurs);
     if (button) return button;
     if (el.matches('dialog,[role="dialog"]')) return null;
   }
