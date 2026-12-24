@@ -1837,6 +1837,7 @@ e2e('options page: a custom site switched on again guards the tab that was open;
     ({ page } = await openService(svc));
     const url = `${new URL(svc.url).origin}/*`;
     assert.equal(await popupStatus(url), 'This page is not protected');
+    assert.equal(await popupStatus(url, true), 'Not scanned: SMP does not run on this page');
 
     await opt.click(pill);
     await opt.waitForFunction(sel => document.querySelector(sel).getAttribute('aria-pressed') === 'true', pill);
@@ -1850,6 +1851,18 @@ e2e('options page: a custom site switched on again guards the tab that was open;
     await page.locator('#cancelBtn').click();
     await triggerSend(page, svc);
     await page.locator('#secureBtn').waitFor({ timeout: 5000 });
+    await page.locator('#cancelBtn').click();
+    // Scan sends nothing by itself, and says so.
+    const before = sent.length;
+    assert.equal(await popupStatus(url, true), 'closed');
+    await page.bringToFront();
+    await page.locator('#secureBtn').click();
+    await page.waitForFunction(() => document.querySelector('#secnote-manual-send-hint-host'), null, { timeout: 20000 });
+    assert.equal(await hintText(page), 'Secured. Press Send yourself.');
+    assert.equal(sentSince(before, new URL(svc.url).host).length, 0);
+    await page.locator(svc.editor).focus();
+    await triggerSend(page, svc);
+    assert.match(assertNoRawSecrets('scanned', await waitForSent(before, new URL(svc.url).host, 5000)), LINK_RE);
   } finally {
     await sw.evaluate(rules => chrome.storage.sync.set({ customRules: rules }), CUSTOM_RULES);
     await page?.close();
@@ -1878,6 +1891,21 @@ e2e('options: the popup on a page of which only frames are guarded, and Scan in 
     assert.deepEqual(await dialogs(), [1, 0]);
   } finally {
     await page.close();
+  }
+});
+
+e2e('options: the popup makes up no values for settings that were not read', async () => {
+  const popup = await context.newPage();
+  try {
+    await popup.addInitScript(() => {
+      const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+      chrome.runtime.sendMessage = (msg, done) => (msg.action === 'getSettings' ? done(null) : send(msg, done));
+    });
+    await popup.goto(new URL('popup.html', sw.url()).href);
+    await popup.waitForFunction(() => /not read/.test(document.getElementById('statusText').textContent));
+    assert.deepEqual(await popup.locator('.facts dd').allTextContents(), ['—', '—', '—']);
+  } finally {
+    await popup.close();
   }
 });
 

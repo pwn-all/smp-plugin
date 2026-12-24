@@ -645,7 +645,9 @@ const checkedSendEvents = new WeakSet();
 
 // The send being held, from the first finding to the replay (or the encryption of a selection):
 //   editor, scopes         the field the send started from; the elements that hold all that goes out with it
-//   button | keyEvent | form + submitter   how to send again; none of them: nothing is sent
+//   button | keyEvent | form + submitter   how to send again; none of them: with the Send button
+//   menu                   the button opens a menu: { at } on a right-click, where it was
+//   scan                   "Scan tab": the user sends
 //   byUser                 a user's own press started it (needed to replace without asking)
 //   asked                  the user pressed Send in the dialog
 //   fields                 the composer's fields when they were last looked at
@@ -662,7 +664,7 @@ let lastOpId = 0;
 const CHECKED_IN_FRAME = { kept: null };
 
 function newOperation(parts) {
-  return { id: ++lastOpId, button: null, keyEvent: null, form: null, submitter: null, scopes: [], byUser: false, fields: [], kept: new Set(), ...parts };
+  return { id: ++lastOpId, button: null, keyEvent: null, form: null, submitter: null, menu: null, scan: false, scopes: [], byUser: false, fields: [], kept: new Set(), ...parts };
 }
 
 // Our own footer line ("One-time view of secrets: <url>", bold on Discord) is blanked to the same
@@ -889,9 +891,10 @@ function finishSend(op) {
   if (undecided(op, findings)) { showModal(op, findings); return; }
   endOperation();
   const { editor, keyEvent, form, submitter } = op;
-  if (!op.button && !keyEvent && !form) return; // Scan tab: the user sends
   // Sent as typed: also what a link was made for a moment ago.
   if (op.kept.size) armFallback(buildBundle([], textOf(op.fields), op.kept));
+  if (op.scan) { leaveSendToUser(op, 'Press Send yourself.'); return; }
+  if (op.menu) { openSendMenu(op); return; }
 
   if (needsManualSend(editor)) {
     focusEditor(editor);
@@ -951,7 +954,7 @@ window.addEventListener('message', async e => {
   }
 });
 
-// ─── Manual scan from popup (works on any site, not gated by isActiveSite) ───
+// ─── Manual scan from popup (in every page this script is in, also a site switched off in Settings) ───
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   // Sites switched on or off in Settings take effect in open tabs without a reload.
@@ -973,9 +976,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.action === 'manualScan') {
     const editor = fieldToScan();
     if (!editor) return;
-    const op = newOperation({ editor, byUser: true, scopes: composerScopes(editor, findSendButtonNear(editor)) });
+    const op = newOperation({ editor, scan: true, byUser: true, scopes: composerScopes(editor, findSendButtonNear(editor)) });
     const findings = composerFindings(op);
-    if (findings.length && !pendingSend) holdSend(op, findings);
+    if (findings.length && !isBusy()) holdSend(op, findings);
     sendResponse({ found: findings.length });
   }
 });

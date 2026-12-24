@@ -46,7 +46,7 @@ async function frameToScan() {
   dot.classList.toggle('warn', !!problem);
   statusText.textContent = problem || 'Protection is on for this page';
 
-  let endpointHost = 'Not set';
+  let endpointHost = stored ? 'Not set' : '—';
   if (settings.apiEndpoint) {
     try {
       endpointHost = new URL(settings.apiEndpoint).hostname;
@@ -56,12 +56,12 @@ async function frameToScan() {
   }
   document.getElementById('infoEndpoint').textContent = endpointHost;
   document.getElementById('infoTtl').textContent =
-    TTL_LABELS[settings.ttl] ?? `${settings.ttl}s`;
+    stored ? TTL_LABELS[settings.ttl] ?? `${settings.ttl}s` : '—';
   const totalPatterns = Number.isInteger(settings.totalPatterns)
     ? settings.totalPatterns
     : (settings.enabledPatterns || []).length;
   document.getElementById('infoPatterns').textContent =
-    `${(settings.enabledPatterns || []).length} / ${totalPatterns}`;
+    stored ? `${(settings.enabledPatterns || []).length} / ${totalPatterns}` : '—';
 
   document.getElementById('optionsBtn').addEventListener('click', () => {
     chrome.runtime.openOptionsPage();
@@ -72,6 +72,7 @@ async function frameToScan() {
     const result = frameId === undefined ? undefined : await askTab('manualScan', { frameId });
     if (result?.found) { window.close(); return; } // the dialog is open on the page
     dot.classList.toggle('warn', !result);
-    statusText.textContent = result ? 'No secrets found in the message field' : 'No message field found on this page';
+    statusText.textContent = result ? 'No secrets found in the message field'
+      : part?.active ? 'No message field found on this page' : 'Not scanned: SMP does not run on this page';
   });
 })();
