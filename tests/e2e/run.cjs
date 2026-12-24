@@ -18,6 +18,7 @@ const { chromium } = require('playwright');
 const { startSecNote, ROOT } = require('../helpers/secnote.cjs');
 const { SERVICES, FORM_PAGES, CUSTOM_HOSTS } = require('./services.cjs');
 const PAGES = [...SERVICES, ...FORM_PAGES];
+const CUSTOM_RULES = PAGES.filter(s => s.custom).map((s, i) => ({ id: `rule${i}`, label: s.name, enabled: true, ...s.custom }));
 
 const SECRETS = {
   password: 'Kx9-mQ2vLp7zT',
@@ -112,7 +113,8 @@ async function fillFields(page, svc) {
 }
 
 async function triggerSend(page, svc) {
-  if (svc.send === 'enter') await page.keyboard.press('Enter');
+  if (svc.sendKey) { await page.locator(svc.send).focus(); await page.keyboard.press(svc.sendKey); }
+  else if (svc.send === 'enter') await page.keyboard.press('Enter');
   else if (svc.send === 'ctrl+enter') await page.keyboard.press('Control+Enter');
   else await page.locator(svc.send).click();
 }
@@ -173,7 +175,7 @@ test.before(async () => {
   await sw.evaluate(async s => { await chrome.storage.sync.set(s); }, {
     apiEndpoint: server.endpoint,
     trustedApiKeys: { [server.endpoint]: server.pubkey },
-    customRules: PAGES.filter(s => s.custom).map((s, i) => ({ id: `rule${i}`, label: s.name, enabled: true, ...s.custom })),
+    customRules: CUSTOM_RULES,
   });
   await sw.evaluate(() => new Promise((resolve, reject) => {
     const deadline = Date.now() + 5000;
@@ -458,6 +460,7 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
     await triggerSend(page, svc);
     await page.locator('#sendAsIsBtn').click();
     await page.waitForTimeout(300);
+    assert.match(await hintText(page), /^Not secured/, 'the raw text is still there');
     await triggerSend(page, svc); // Discord: the user's own Enter goes through after the decision
     const asIs = await waitForSent(before, host, 5000);
     assert.equal(asIs.length, 1);
@@ -550,10 +553,393 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
   }
 });
 
-// ── Security: attacks from the page (docs/security-review.md) ────────────────────────────────
 const guardShadow = page => page.evaluate(() => !!document.querySelector('#secnote-guard-host'));
 
-(only({ name: 'security' }) ? test : test.skip)('security: CWE-1021 / CAPEC-103 a page script cannot press Secure & Send for the user', async () => {
+// ── Holding, replacing and sending again ────────────────────────────────────────────────────
+const e2e = (name, fn) => (only({ name }) ? test : test.skip)(name, fn); // the name picks the ONLY part
+const service = prefix => SERVICES.find(s => s.name.startsWith(prefix));
+const dialogItems = page => page.locator('#secnote-guard-host .secret-item');
+const hintText = page => page.evaluate(() =>
+  document.querySelector('#secnote-manual-send-hint-host')?.shadowRoot.querySelector('.hint').textContent.trim() ?? null);
+// What was sent, with form-encoded bodies decoded.
+const plainBody = payloads => payloads.map(p => (/^[\w-]+=/.test(p.body) ? [...new URLSearchParams(p.body)].map(kv => kv.join('=')).join('\n') : p.body)).join('\n');
+
+async function secureAndWait(page, from, host) {
+  await page.locator('#secureBtn').click({ timeout: 5000 });
+  const payloads = await waitForSent(from, host);
+  await page.waitForTimeout(500);
+  assert.equal(sentSince(from, host).length, 1, 'expected one send');
+  return payloads;
+}
+
+// The server answers late, or requests to `fail` break off as on a lost connection.
+async function withServer({ delay = 0, fail = null }, act) {
+  await sw.evaluate(({ delay, fail }) => {
+    globalThis.realFetch ||= fetch;
+    globalThis.fetch = async (url, init) => {
+      await new Promise(r => setTimeout(r, delay));
+      if (fail && String(url).includes(fail)) throw new TypeError('Failed to fetch');
+      return realFetch(url, init);
+    };
+  }, { delay, fail });
+  try { await act(); } finally { await sw.evaluate(() => { globalThis.fetch = realFetch; }); }
+}
+
+async function withSettings(values, restore, act) {
+  await sw.evaluate(v => chrome.storage.sync.set(v), values);
+  try { await act(); } finally { await sw.evaluate(v => chrome.storage.sync.set(v), restore); }
+}
+
+for (const prefix of ['Gmail compose, Send', 'Outlook on the web /owa/', 'Proton Mail composer', 'Custom: webmail compose']) {
+  const svc = service(prefix);
+  const host = new URL(svc.url).host;
+  const [to, [subject]] = svc.fields;
+  e2e(`${prefix}: Subject and body hold different secrets`, async () => {
+    const { page, errors } = await openService(svc);
+    try {
+      await typeMessage(page, svc, LINES.slice(0, 2));
+      await fillFields(page, { fields: [to, [subject, `db password: ${SECRETS.dbPassword}`]] });
+      const before = sent.length;
+      await triggerSend(page, svc);
+      await page.locator('#secureBtn').waitFor({ timeout: 5000 });
+      assert.equal(await dialogItems(page).count(), 2, 'the dialog lists the secrets of every field');
+      const payloads = await secureAndWait(page, before, host);
+      assertNoRawSecrets(prefix, payloads);
+      const all = plainBody(payloads);
+      assert.match(all, /db password: \{SC:000\d\}/);
+      const links = all.match(new RegExp(LINK_RE.source, 'g')) || [];
+      assert.equal(links.length, 1, `one note, its link in the body only:\n${all}`);
+      const note = await server.viewNote(links[0].replace('&amp;', '&'));
+      assert.ok(note.includes(SECRETS.password) && note.includes(SECRETS.dbPassword), note);
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  e2e(`${prefix}: a secret in the Subject only, sent from the body`, async () => {
+    const { page } = await openService(svc);
+    try {
+      await fillFields(page, { fields: [to, [subject, `db password: ${SECRETS.dbPassword}`]] });
+      await typeMessage(page, svc, ['see the subject']);
+      const before = sent.length;
+      await triggerSend(page, svc);
+      const payloads = await secureAndWait(page, before, host);
+      assertNoRawSecrets(prefix, payloads);
+      assert.match(plainBody(payloads), new RegExp(`db password: \\{SC:0001\\} One-time view of secrets: ${LINK_RE.source}`), 'the link goes where the placeholder is');
+    } finally {
+      await page.close();
+    }
+  });
+}
+
+e2e('Custom: webmail compose: a body that takes the replacement back: the Subject stays too, nothing is sent', async () => {
+  const svc = service('Custom: webmail compose');
+  const [to, [subject]] = svc.fields;
+  const { page } = await openService(svc);
+  try {
+    await typeMessage(page, svc, LINES.slice(0, 2));
+    await fillFields(page, { fields: [to, [subject, `db password: ${SECRETS.dbPassword}`]] });
+    await page.evaluate(sel => {
+      const body = document.querySelector(sel);
+      const html = body.innerHTML;
+      body.addEventListener('input', () => { body.innerHTML = html; });
+    }, svc.editor);
+    const before = sent.length;
+    await triggerSend(page, svc);
+    await page.locator('#secureBtn').click({ timeout: 5000 });
+    await page.locator('#errorBox.visible').waitFor({ timeout: 20000 });
+    assert.equal(await page.locator(subject).inputValue(), `db password: ${SECRETS.dbPassword}`, 'a placeholder without its link');
+    assert.equal(sentSince(before, new URL(svc.url).host).length, 0);
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('Custom: webmail compose: what the user leaves unticked is sent as typed, without asking again', async () => {
+  const svc = service('Custom: webmail compose');
+  const { page } = await openService(svc);
+  try {
+    await typeMessage(page, svc, LINES.slice(0, 2));
+    await typeInto(page, '[name=subject]', `db password: ${SECRETS.dbPassword}`);
+    const before = sent.length;
+    await triggerSend(page, svc);
+    await page.locator('#secnote-guard-host .secret-item', { hasText: 'S3c' }).locator('input').click({ timeout: 5000 });
+    const all = plainBody(await secureAndWait(page, before, 'webmail.snappy.test'));
+    assert.ok(all.includes(`db password: ${SECRETS.dbPassword}`) && !all.includes(SECRETS.password), all);
+    assert.equal(await guardShadow(page), false);
+  } finally {
+    await page.close();
+  }
+});
+
+const PEM = ['-----BEGIN PRIVATE KEY-----', 'MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgQm8rT2VkS1pX',
+  'aHhGd3RQbUxqUm5ZdkJjWGpLcExtTm9QcVJzVHVWd1h5WjEyMzQ1Njc4OTAx', '-----END PRIVATE KEY-----'];
+for (const prefix of ['Gmail compose, Send', 'Proton Mail composer', 'Outlook on the web /owa/']) {
+  e2e(`${prefix}: a PEM key over several lines of the body`, async () => {
+    const svc = service(prefix);
+    const { page, errors } = await openService(svc);
+    try {
+      await typeMessage(page, svc, ['deploy key:', ...PEM, 'bye']);
+      await fillFields(page, svc);
+      const before = sent.length;
+      await triggerSend(page, svc);
+      const payloads = await secureAndWait(page, before, new URL(svc.url).host);
+      const all = plainBody(payloads);
+      for (const line of PEM) assert.ok(!all.includes(line), `${prefix}: part of the key left the page:\n${all}`);
+      assert.match(all, /deploy key:[\s\S]*\{SC:0001\}[\s\S]*bye/);
+      assert.equal(all.split('One-time view').length, 2, all);
+      assert.ok((await server.viewNote(all.match(LINK_RE)[0].replace('&amp;', '&'))).includes(PEM.join('\n')));
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+}
+
+e2e('Gmail compose: the address behind a link goes with its text', async () => {
+  const svc = service('Gmail compose, Send');
+  const { page } = await openService(svc);
+  try {
+    const url = `https://deploy:${SECRETS.dbPassword}@db.corp.example/admin?a=1&b=2`;
+    await page.evaluate(([sel, url]) => {
+      const a = Object.assign(document.createElement('a'), { href: url, textContent: url });
+      document.querySelector(sel).replaceChildren('login ', a);
+    }, [svc.editor, url]);
+    await fillFields(page, svc);
+    const before = sent.length;
+    await triggerSend(page, svc);
+    const all = plainBody(await secureAndWait(page, before, 'mail.google.com'));
+    assert.ok(!all.includes(SECRETS.dbPassword), `the link's target kept the password:\n${all}`);
+    assert.match(all, /\{SC:0001\}/);
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('Gmail compose: Enter in the Subject only moves on', async () => {
+  const svc = service('Gmail compose, Send');
+  const { page } = await openService(svc);
+  try {
+    await typeInto(page, '[name=subjectbox]', `db password: ${SECRETS.dbPassword}`);
+    await page.keyboard.press('Enter');
+    await assertNoDialog(page, 'a half-written mail');
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('Custom: a password split by formatting is replaced as a whole, copies of a code too', async () => {
+  const svc = service('Custom: chat widget that sends on keypress');
+  const { page } = await openService(svc);
+  try {
+    await page.locator(svc.editor).click();
+    await page.keyboard.type('password: Kx9-', { delay: 0 });
+    await page.keyboard.press('Control+b');
+    await page.keyboard.type('mQ2v', { delay: 0 });
+    await page.keyboard.press('Control+b');
+    await page.keyboard.type('Lp7zT now', { delay: 0 });
+    await page.keyboard.press('Shift+Enter');
+    await page.keyboard.type('PIN: 4821 and again 4821, order 48210', { delay: 0 });
+    const before = sent.length;
+    await page.keyboard.press('Enter');
+    const { content } = JSON.parse((await secureAndWait(page, before, 'widget.chat.test'))[0].body);
+    assert.match(content, /^password: \{SC:0001\} now\nPIN: \{SC:0002\} and again \{SC:0002\}, order 48210\n/);
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('Custom: every copy of a value is replaced, a longer value before the one inside it', async () => {
+  const svc = service('Custom: Mattermost');
+  const { page } = await openService(svc);
+  try {
+    await typeMessage(page, svc, [`password: ${SECRETS.password}`, `new password: ${SECRETS.password}8q`, `PIN: 4821 and again 4821, order 48210, not ${SECRETS.password}`]);
+    const before = sent.length;
+    await triggerSend(page, svc);
+    const { message } = JSON.parse((await secureAndWait(page, before, 'chat.corp.test'))[0].body);
+    assert.match(message, /^password: \{SC:0001\}\nnew password: \{SC:0002\}\nPIN: \{SC:0003\} and again \{SC:0003\}, order 48210, not \{SC:0001\}\n/);
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('Custom: text typed while the link is made is secured but not sent', async () => {
+  const svc = service('Custom: Mattermost');
+  const { page } = await openService(svc);
+  try {
+    await withServer({ delay: 500 }, async () => {
+      await typeMessage(page, svc, [`password: ${SECRETS.password}`]);
+      const before = sent.length;
+      await triggerSend(page, svc);
+      await page.locator('#secureBtn').click({ timeout: 5000 });
+      await page.locator(svc.editor).focus();
+      await page.keyboard.press('Home');
+      await page.keyboard.type('hi, the ', { delay: 0 });
+      await page.waitForFunction(sel => document.querySelector(sel).value.includes('{SC:0001}'), svc.editor, { timeout: 20000 });
+      await page.waitForTimeout(500);
+      assert.match(await page.locator(svc.editor).inputValue(), /^hi, the password: \{SC:0001\}\n/);
+      assert.equal(sentSince(before, 'chat.corp.test').length, 0, 'a half-written message was sent');
+      assert.match(await hintText(page), /not sent/);
+      await page.keyboard.press('Enter');
+      const payloads = await waitForSent(before, 'chat.corp.test', 5000);
+      assert.match(assertNoRawSecrets('edited', payloads), /hi, the password: \{SC:0001\}/);
+    });
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('Custom: a secret changed while the link is made stops the send', async () => {
+  const svc = service('Custom: Mattermost');
+  const { page } = await openService(svc);
+  try {
+    await withServer({ delay: 500 }, async () => {
+      await typeMessage(page, svc, [`password: ${SECRETS.password}`]);
+      const before = sent.length;
+      await triggerSend(page, svc);
+      await page.locator('#secureBtn').click({ timeout: 5000 });
+      await page.locator(svc.editor).focus();
+      await page.keyboard.press('End');
+      await page.keyboard.press('Backspace');
+      await page.keyboard.type('X9', { delay: 0 });
+      await page.locator('#errorBox.visible').waitFor({ timeout: 20000 });
+      assert.match(await page.locator('#errorBox').textContent(), /changed/);
+      assert.equal(await page.locator(svc.editor).inputValue(), `password: ${SECRETS.password.slice(0, -1)}X9`, 'nothing may be replaced');
+      assert.equal(sentSince(before, 'chat.corp.test').length, 0);
+      // The dialog now offers what is in the text.
+      assert.match(assertNoRawSecrets('changed', await secureAndWait(page, before, 'chat.corp.test')), LINK_RE);
+    });
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('Custom: closing the dialog while the link is made leaves the next message alone', async () => {
+  const svc = service('Custom: Mattermost');
+  const { page } = await openService(svc);
+  try {
+    await withServer({ delay: 700 }, async () => {
+      await typeMessage(page, svc, [`password: ${SECRETS.password}`]);
+      const before = sent.length;
+      await triggerSend(page, svc);
+      await page.locator('#secureBtn').click({ timeout: 5000 });
+      await page.locator('#overlay').click({ position: { x: 5, y: 5 } });
+      assert.equal(await guardShadow(page), false);
+      await page.keyboard.press('Control+A');
+      await page.keyboard.type(`db password: ${SECRETS.dbPassword}`, { delay: 0 });
+      await page.keyboard.press('Enter');
+      await page.locator('#secureBtn').waitFor({ timeout: 5000 });
+      await page.waitForTimeout(6000); // the first link would be ready by now
+      assert.ok(await guardShadow(page), 'the dialog of the second message is gone');
+      assert.equal(await page.locator(svc.editor).inputValue(), `db password: ${SECRETS.dbPassword}`);
+      assert.equal(sentSince(before, 'chat.corp.test').length, 0);
+      await page.locator('#cancelBtn').click();
+    });
+  } finally {
+    await page.close();
+  }
+});
+
+for (const fail of ['/info', '/api/v1/init', '/api/v1/notes']) {
+  e2e(`Custom: the connection breaks at ${fail}: nothing is sent, the text stays, a second try works`, async () => {
+    const svc = service('Custom: Mattermost');
+    const { page } = await openService(svc);
+    try {
+      await typeMessage(page, svc, LINES);
+      const before = sent.length;
+      await triggerSend(page, svc);
+      await withServer({ fail }, async () => {
+        await page.locator('#secureBtn').click({ timeout: 5000 });
+        await page.locator('#errorBox.visible').waitFor({ timeout: 20000 });
+      });
+      assert.match(await page.locator('#errorBox').textContent(), /could not reach the SecNote server/i);
+      assert.equal(await page.locator(svc.editor).inputValue(), LINES.join('\n'));
+      assert.equal(sentSince(before, 'chat.corp.test').length, 0);
+      assert.match(assertNoRawSecrets(fail, await secureAndWait(page, before, 'chat.corp.test')), LINK_RE);
+    } finally {
+      await page.close();
+    }
+  });
+}
+
+e2e('Custom: a ticket form with a Subject does not switch off the chat next to it', async () => {
+  const svc = service('Custom: Mattermost');
+  const page = await context.newPage();
+  const url = `${new URL(svc.url).origin}/desk`;
+  await withSettings({ customRules: [{ id: 'desk', label: 'desk', enabled: true, pattern: '*://chat.corp.test/**', inputType: 'div', inputSelector: '' }] },
+    { customRules: CUSTOM_RULES }, async () => {
+      try {
+        await page.route(url, route => route.fulfill({ contentType: 'text/html', body: `<!doctype html><meta charset="utf-8"><div id="app">
+          <input type="hidden" name="subject_id" value="7">
+          <form id="ticket"><input name="subject" aria-label="Subject"><textarea name="message"></textarea><button type="submit">Create ticket</button></form>
+          <form id="mail"><input name="subject" aria-label="Subject"><textarea name="source" hidden></textarea>
+            <iframe id="body" title="Body" srcdoc="<!doctype html><body contenteditable></body>"></iframe></form>
+          <div class="chat"><textarea id="chat"></textarea></div></div>
+          <script>const post = text => fetch('/api/x', { method: 'POST', body: text });
+            ticket.onsubmit = e => { e.preventDefault(); post(ticket.elements.subject.value + '|' + ticket.message.value); };
+            chat.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); post(chat.value); } };</script>` }));
+        await page.goto(url);
+        await page.waitForTimeout(400);
+        let before = sent.length;
+        await typeInto(page, '#chat', `password: ${SECRETS.password}`);
+        await page.keyboard.press('Enter');
+        assertNoRawSecrets('chat', await secureAndWait(page, before, 'chat.corp.test'));
+
+        // The form: both fields in one dialog, from a button no list of labels knows.
+        before = sent.length;
+        await typeInto(page, '#ticket [name=subject]', `password: ${SECRETS.password}`);
+        await typeInto(page, '[name=message]', `db password: ${SECRETS.dbPassword}`);
+        await page.click('#ticket button');
+        assert.match(assertNoRawSecrets('ticket', await secureAndWait(page, before, 'chat.corp.test')), /^password: \{SC:0001\}\|db password: \{SC:0002\}\nOne-time/);
+
+        // A mail whose body is an iframe of its form, next to the hidden textarea it was made from (TinyMCE).
+        await page.frameLocator('#body').locator('body').click();
+        await page.keyboard.type(`password: ${SECRETS.password}`, { delay: 0 });
+        await page.keyboard.press('Enter');
+        await assertNoDialog(page, 'a new line in a mail');
+      } finally {
+        await page.close();
+      }
+    });
+});
+
+e2e('Google Chat: an Enter that picks an input-method candidate is no send', async () => {
+  const svc = service('Google Chat (');
+  const { page } = await openService(svc);
+  try {
+    await typeMessage(page, svc, [`password: ${SECRETS.password}`]);
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 229 });
+    await assertNoDialog(page, 'input method');
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('Discord: the app\'s own drafts are left alone', async () => {
+  const svc = service('Discord (');
+  const { page } = await openService(svc);
+  const drafts = JSON.stringify({ _state: { 7: { 2000: { 0: { draft: 'the next message' } } } } });
+  try {
+    await page.evaluate(d => localStorage.setItem('DraftStore', d), drafts);
+    await typeMessage(page, svc, LINES.slice(0, 2));
+    // The model kept the raw text, so the network fallback is what protects this send.
+    const before = sent.length;
+    await page.evaluate(d => window.dispatchEvent(new CustomEvent('secnote-fallback', { detail: d })),
+      JSON.stringify({ pattern: '(' + SECRETS.password + ')', placeholders: ['{SC:0001}'], url: 'https://notes.example/?p=x#y' }));
+    await page.evaluate(t => fetch('/api/v9/channels/2000/messages', { method: 'POST', body: JSON.stringify({ content: t }) }), LINES[1]);
+    assertNoRawSecrets('discord', await waitForSent(before, 'discord.com', 5000));
+    await page.waitForTimeout(700);
+    assert.equal(await page.evaluate(() => localStorage.getItem('DraftStore')), drafts);
+  } finally {
+    await page.close();
+  }
+});
+
+// ── Security: attacks from the page (docs/security-review.md) ────────────────────────────────
+
+(only({ name: 'security' }) ? test : test.skip)('security: CWE-1021 / CAPEC-103 a page script cannot press Secure & Send or Send as-is for the user', async () => {
   const svc = SERVICES.find(s => s.name.startsWith('Custom: Mattermost'));
   const host = new URL(svc.url).host;
   const { page } = await openService(svc);
@@ -567,6 +953,7 @@ const guardShadow = page => page.evaluate(() => !!document.querySelector('#secno
       const btn = document.querySelector('#secnote-guard-host').shadowRoot.getElementById('secureBtn');
       btn.click();
       btn.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }));
+      document.querySelector('#secnote-guard-host').shadowRoot.getElementById('sendAsIsBtn').click();
     });
     await page.waitForTimeout(2500);
     assert.ok(await guardShadow(page), 'the dialog closed on a scripted click');
@@ -647,6 +1034,130 @@ const guardShadow = page => page.evaluate(() => !!document.querySelector('#secno
   } finally {
     await page.close();
   }
+});
+
+e2e('security: a different message after Secure & Send is checked like any other', async () => {
+  const svc = service('WhatsApp Web');
+  const host = new URL(svc.url).host;
+  const { page } = await openService(svc);
+  try {
+    await typeMessage(page, svc, LINES.slice(0, 2));
+    await triggerSend(page, svc);
+    await page.locator('#secureBtn').click({ timeout: 5000 });
+    await page.waitForFunction(() => !document.querySelector('#secnote-guard-host'), null, { timeout: 30000 });
+    await page.waitForTimeout(300);
+    const before = sent.length;
+    await page.keyboard.press('Control+A');
+    await page.keyboard.type(`db password: ${SECRETS.dbPassword}`, { delay: 0 });
+    await page.keyboard.press('Enter');
+    await page.locator('#secureBtn').waitFor({ timeout: 5000 });
+    assert.equal(sentSince(before, host).length, 0, 'the new password left raw');
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('security: a link behind the words "One-time view:" is checked, unless it is a note', async () => {
+  const svc = service('Custom: Mattermost');
+  const host = new URL(svc.url).host;
+  const { page } = await openService(svc);
+  try {
+    await typeMessage(page, svc, [`One-time view: https://ops:${SECRETS.dbPassword}@files.corp.example/x`]);
+    const before = sent.length;
+    await triggerSend(page, svc);
+    await page.locator('#secureBtn').waitFor({ timeout: 5000 });
+    assert.equal(sentSince(before, host).length, 0);
+    assertNoRawSecrets('look-alike line', await secureAndWait(page, before, host));
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('security: text that cannot be checked is held, not sent', async () => {
+  const svc = service('Custom: Mattermost');
+  const host = new URL(svc.url).host;
+  const { page } = await openService(svc);
+  try {
+    // A password the connection-string rule once failed on, together with another secret.
+    await typeMessage(page, svc, ['postgres://app:50%off!Pw@db.corp.example/x', LINES[1]]);
+    let before = sent.length;
+    await triggerSend(page, svc);
+    const first = await secureAndWait(page, before, host);
+    assert.ok(!assertNoRawSecrets('stray %', first).includes('50%off'));
+
+    // Longer than the detector reads at once: one secret across its limit, one behind it.
+    const long = `${'just a log line\n'.repeat(15_624)}password: ${SECRETS.password}\n${'just a log line\n'.repeat(5_000)}${LINES[2]}`;
+    await page.locator(svc.editor).evaluate((el, text) => { // fill() takes half a minute for this
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, text);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.focus();
+    }, long);
+    before = sent.length;
+    await triggerSend(page, svc);
+    await page.locator('#secureBtn').waitFor({ timeout: 5000 });
+    assert.equal(await dialogItems(page).count(), 2);
+    assert.match(assertNoRawSecrets('long text', await secureAndWait(page, before, host)), LINK_RE);
+
+    // The detector itself breaks.
+    await sw.evaluate(async url => {
+      const [tab] = await chrome.tabs.query({ url: `${url}/*` });
+      await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => { SecNoteSecretDetector.findSecrets = () => { throw new Error('boom'); }; } });
+    }, new URL(svc.url).origin);
+    await page.locator(svc.editor).fill(LINES[1]);
+    before = sent.length;
+    await triggerSend(page, svc);
+    await page.locator('#secureBtn').waitFor({ timeout: 5000 });
+    assert.match(await dialogItems(page).textContent(), /could not be checked/);
+    assert.equal(sentSince(before, host).length, 0);
+    await page.locator('#sendAsIsBtn').click();
+    assert.match((await waitForSent(before, host, 5000))[0].body, new RegExp(SECRETS.password), 'the user can still send it');
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('security: CWE-352 "Replace secrets without asking" works for the user\'s own send only', async () => {
+  const owa = service('Outlook on the web /owa/');
+  const host = new URL(owa.url).host;
+  await withSettings({ autoReplace: true }, { autoReplace: false }, async () => {
+    const { page } = await openService(owa);
+    try {
+      await typeMessage(page, owa, LINES.slice(0, 2)); // the page has the user's activation
+      await page.evaluate(sel => document.querySelector(sel).dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true })), owa.editor);
+      await page.waitForTimeout(2500);
+      assert.ok(await guardShadow(page), 'a made-up key must ask');
+      assert.ok((await page.locator(owa.editor).innerText()).includes(SECRETS.password), 'a made-up key made a note');
+      await page.locator('#cancelBtn').click();
+
+      let before = sent.length;
+      await withServer({ fail: '/api/v1/notes' }, async () => {
+        await page.keyboard.press('Control+Enter');
+        await page.locator('#errorBox.visible').waitFor({ timeout: 20000 });
+      });
+      assert.equal(sentSince(before, host).length, 0, 'a failure opens the dialog');
+      await page.locator('#cancelBtn').click();
+
+      before = sent.length;
+      await page.keyboard.press('Control+Enter');
+      const payloads = await waitForSent(before, host);
+      assert.equal(await guardShadow(page), false);
+      assert.match(assertNoRawSecrets('without asking', payloads), LINK_RE);
+    } finally {
+      await page.close();
+    }
+    // The re-dispatched keys of a built-in app are the user's.
+    const proton = service('Proton Mail: Ctrl+Enter');
+    const { page: mail } = await openService(proton);
+    try {
+      await typeMessage(mail, proton, LINES.slice(0, 2));
+      const before = sent.length;
+      await mail.keyboard.press('Control+Enter');
+      assert.match(assertNoRawSecrets('proton', await waitForSent(before, 'mail.proton.me')), LINK_RE);
+    } finally {
+      await mail.close();
+    }
+  });
 });
 
 (only({ name: 'security' }) ? test : test.skip)('security: a Send button with no composer behind it works on a page with frames', async () => {

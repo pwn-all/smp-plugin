@@ -42,6 +42,8 @@ const SERVICES = [
         .forEach(b => b.setAttribute('aria-disabled', String(!ed.getText().trim())));
       ed.root.addEventListener('input', () => setTimeout(sync));
       sendBtn.onclick = () => { if (sendBtn.getAttribute('aria-disabled') !== 'true') __send(ed.getText()); };
+      // Preferences → "When writing a message, press Enter to start a new line": Ctrl/Cmd+Enter sends.
+      ed.root.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) __send(ed.getText()); }, true);
       document.querySelector('[data-qa=texty_send_options_button]').onclick = () => { window.__opened = 'Schedule for later'; };`,
     editor: '.ql-editor',
     send: 'enter',
@@ -268,7 +270,10 @@ const SERVICES = [
       const send = () => __send(body.innerHTML);
       const gButton = (el, action) => { let down = false;
         el.addEventListener('mousedown', e => { if (e.button === 0) down = true; });
-        el.addEventListener('mouseup', e => { if (down && e.button === 0) action(); down = false; }); };
+        el.addEventListener('mouseup', e => { if (down && e.button === 0) action(); down = false; });
+        // goog.ui.Button: Enter acts on keydown, Space on keyup.
+        el.addEventListener('keydown', e => { if (e.key === 'Enter') { e.stopPropagation(); action(); } });
+        el.addEventListener('keyup', e => { if (e.key === ' ') action(); }); };
       gButton(document.querySelector('.aoO'), send);
       gButton(document.querySelector('.hG'), () => { window.__opened = 'More send options'; });
       document.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } });
@@ -555,6 +560,16 @@ SERVICES.push(
     editor: '#editable-message-text-modal', send: '.AttachmentModal button' },
   // custom: the site rule comes from the page above.
   { ...page('Gmail compose'), name: 'Gmail compose, Ctrl+Enter from the Subject line', send: 'ctrl+enter' },
+  { ...page('Gmail compose'), name: 'Gmail compose: Enter on the focused Send button', sendKey: 'Enter' },
+  { ...page('Gmail compose'), name: 'Gmail compose: Space on the focused Send button', sendKey: 'Space' },
+  { ...page('Gmail compose'), name: 'Gmail compose in French: Send is "Envoyer"', url: 'https://mail.google.com/mail/u/1/#inbox?compose=new',
+    body: page('Gmail compose').body.replaceAll('Send ‪', 'Envoyer ‪').replace('>Send</div>', '>Envoyer</div>') },
+  { ...page('Outlook'), name: 'Outlook on the web in French: "Envoyer" is the only mark of Send', url: 'https://mail.contoso.com/fr/owa/',
+    body: page('Outlook').body.replace('<button title="Send" aria-label="Send">Send</button>', '<button title="Envoyer (Ctrl+Entrée)">Envoyer</button>'),
+    script: page('Outlook').script.replace('button[title=Send]', 'button[title^=Envoyer]'), send: 'button[title^=Envoyer]' },
+  { ...page('Slack'), name: 'Slack: Ctrl+Enter sends (Enter starts a new line)', send: 'ctrl+enter' },
+  { ...page('Telegram Web K'), name: 'Telegram Web K: Ctrl+Enter', send: 'ctrl+enter' },
+  { ...page('WhatsApp'), name: 'WhatsApp Web: Ctrl+Enter', send: 'ctrl+enter' },
   { ...page('Proton Mail composer'), name: 'Proton Mail: Ctrl+Enter in the body (re-dispatched on the iframe)',
     fields: undefined, send: 'ctrl+enter' },
   { ...page('Custom: VK'), custom: undefined, name: 'Custom: VK Messenger: Send button (records voice while empty)', send: '[data-testid=vkme_composer_send]' },

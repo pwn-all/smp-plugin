@@ -5,9 +5,13 @@
 // Sensitivity label → Shannon entropy threshold mapping.
 const STAT_ENTROPY_MAP = { low: 4.0, medium: 3.5, high: 3.0 };
 
+// A long message is scanned in parts of this size (a bound for hostile input in one pass), each
+// starting before the end of the last one, so that a secret cut by one part is whole in the other.
+const SCAN_CHARS = 250_000;
+const SCAN_OVERLAP = 20_000;
+const UNSCANNED = 'unscanned';
+
 function findSecrets(text, enabledPatterns, statSettings) {
-  const detector = globalThis.SecNoteSecretDetector;
-  if (!detector?.findSecrets) return [];
   const enabled = Array.isArray(enabledPatterns) ? new Set(enabledPatterns) : null;
 
   // Build statistical tier options from extension settings.
@@ -20,7 +24,20 @@ function findSecrets(text, enabledPatterns, statSettings) {
     minEntropyWithContext: Math.min(minEntropy, 3.0),
   };
 
-  return detector.findSecrets(text, { maxInputChars: 250_000, statisticalTier, enabledIds: enabled });
+  try {
+    const found = [];
+    for (let from = 0; from < text.length; from += SCAN_CHARS - SCAN_OVERLAP) {
+      const part = text.slice(from, from + SCAN_CHARS);
+      const last = from + SCAN_CHARS >= text.length;
+      found.push(...globalThis.SecNoteSecretDetector.findSecrets(part, { maxInputChars: SCAN_CHARS, statisticalTier, enabledIds: enabled })
+        .filter(f => last || f.end < part.length));
+      if (last) break;
+    }
+    return found;
+  } catch {
+    // Not checked is not clean: the whole text is a finding, the send is held and the user decides.
+    return [{ id: UNSCANNED, type: 'Text that could not be checked', value: text.trim() }];
+  }
 }
 
 function maskValue(v) {
@@ -31,7 +48,7 @@ function maskValue(v) {
 
 // ─── Platform / send-key detection ───────────────────────────────────────────
 // sendMode values:
-//   'enter' — plain Enter sends (instant messaging: Slack, Discord, …)
+//   'enter' — Enter sends, or Ctrl/Cmd+Enter where the app is set to that (instant messaging: Slack, Discord, …)
 //   'ctrl'  — Ctrl/Cmd+Enter sends (email composers: Gmail, Outlook, …)
 //   'auto'  — detect from element type (notes, AI, social, dev tools, …)
 
@@ -178,15 +195,6 @@ function isWhatsAppHost() {
   return /^web\.whatsapp\.com$/i.test(host);
 }
 
-function getPlatformId() {
-  if (isDiscordHost()) return 'discord';
-  if (isSlackHost()) return 'slack';
-  if (isTelegramHost()) return 'telegram';
-  if (isTeamsHost()) return 'teams';
-  if (isWhatsAppHost()) return 'whatsapp';
-  return 'generic';
-}
-
 function isDiscordEditor(editor) {
   const el = resolveEditorElement(editor);
   if (!el || !isDiscordHost()) return false;
@@ -255,27 +263,42 @@ function isGuardedChatEditor(editor) {
 
 function isSendKeyEvent(e) {
   if (e.key !== 'Enter') return false;
+  if (e.isComposing || e.keyCode === 229) return false; // this Enter picks an input-method candidate
   const rule = getActivePlatformRule();
   if (!rule) return false;
 
   const mode = rule.sendMode;
 
-  if (mode === 'enter') return !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey;
+  // Slack and Telegram have a setting where Enter starts a line and Ctrl/Cmd+Enter sends.
+  if (mode === 'enter') return !e.shiftKey && !e.altKey;
   if (mode === 'ctrl')  return e.ctrlKey || e.metaKey;
 
   // 'auto' — infer from element type (a key re-dispatched on an <iframe>: the editor focused in it)
   let el = eventTarget(e);
   if (el?.tagName === 'IFRAME') el = deepActiveElement();
-  if (el?.tagName !== 'INPUT' && (el?.tagName === 'TEXTAREA' || el?.isContentEditable) && isMailComposer(el)) {
-    // A mail body: Enter starts a new line (a dialog there would end in pressing Send on a
-    // half-written mail); Ctrl/Cmd+Enter and the Send button send.
-    return e.ctrlKey || e.metaKey;
-  }
+  if (el?.tagName !== 'TEXTAREA' && el?.tagName !== 'INPUT' && !el?.isContentEditable) return false;
+  // A mail: Enter starts a new line or leaves the Subject (a dialog there would end in pressing
+  // Send on a half-written mail); Ctrl/Cmd+Enter and the Send button send.
+  if (mailComposer(el)) return e.ctrlKey || e.metaKey;
   // Chat composers send on Enter or Ctrl/Cmd+Enter; Shift+Enter is a newline. A <textarea>
   // whose Enter only adds a line still opens the dialog when it holds a secret: a false alarm
   // costs a click, a missed send leaks the secret.
-  if (el?.tagName === 'TEXTAREA' || el?.isContentEditable || el?.tagName === 'INPUT') return !e.shiftKey;
-  return false;
+  return !e.shiftKey;
+}
+
+// One step up the page, also out of a shadow root and out of a same-origin iframe (TinyMCE,
+// Proton's body).
+function parentOf(el) {
+  if (el.parentElement) return el.parentElement;
+  const host = el.getRootNode?.().host;
+  if (host) return host;
+  try { return el.ownerDocument?.defaultView?.frameElement || null; } catch { return null; }
+}
+
+// The top of the page: what is only here together is not one composer.
+function isPageBody(el) {
+  if (el.tagName !== 'BODY') return false;
+  try { return !el.ownerDocument.defaultView?.frameElement; } catch { return true; }
 }
 
 // A mail compose window has a Subject field next to the body (Gmail, Outlook, Proton, Roundcube,
@@ -283,12 +306,23 @@ function isSendKeyEvent(e) {
 const SUBJECT_FIELD = ['name', 'id', 'aria-label', 'placeholder', 'data-testid']
   .flatMap(a => [`input[${a}*="subject" i]`, `input[${a}*="тема" i]`]).join(',');
 
-function isMailComposer(editor) {
-  for (let el = editor, i = 0; el && i < 20; i++) {
-    el = el.parentElement || (() => { try { return el.ownerDocument?.defaultView?.frameElement || null; } catch { return null; } })();
-    if (el?.querySelector?.(SUBJECT_FIELD)) return true;
+// The element that holds the whole mail (Subject and body), or null when this is no mail.
+function mailComposer(editor) {
+  // Gmail's replies have only a hidden Subject; on other sites a hidden subject_id says nothing.
+  const hiddenCounts = getActivePlatformRule()?._builtin;
+  const around = new Set();
+  for (let el = editor; el; el = parentOf(el)) around.add(el);
+  const belongs = field => {
+    if (field.type === 'hidden' && !hiddenCounts) return false;
+    // A ticket form next to a chat widget: that Subject has a message field of its own.
+    const form = field.form;
+    return !form || around.has(form) || !form.querySelector(`textarea, ${CONTENTEDITABLE}`);
+  };
+  for (let el = parentOf(editor), i = 0; el && i < 20 && !isPageBody(el); el = parentOf(el), i++) {
+    if ([...el.querySelectorAll(SUBJECT_FIELD)].some(belongs)) return el;
+    if (el.matches('form,dialog,[role="dialog"]')) return null;
   }
-  return false;
+  return null;
 }
 
 // ─── Editor helpers ───────────────────────────────────────────────────────────
@@ -296,7 +330,7 @@ function isMailComposer(editor) {
 // contenteditable="", "plaintext-only" (Nextcloud Talk) and "true" all make an editor.
 const CONTENTEDITABLE = '[contenteditable]:not([contenteditable="false"])';
 const EDITOR_QUERY =
-  `${CONTENTEDITABLE}, textarea, input[type="text"], input[type="search"], input[type="url"]`;
+  `${CONTENTEDITABLE}, textarea, input:not([type]), input[type="text"], input[type="search"], input[type="url"]`;
 
 // Matches attribute values that identify personal-info / account fields.
 // These are never message bodies and must never be scanned for secrets.
@@ -547,7 +581,15 @@ const SEND_BTN_SELECTORS = [
   // VK Messenger
   '[data-testid="vkme_composer_send"]',
   '.composer-send-button',
+  '.aoO',                                     // Gmail
+  '[jsname="GBTyxb"]',                        // Google Chat
+  '.main-button.send',                        // Telegram Web A
 ];
+
+// "Send" at the start or the end of a label in other interface languages, for buttons known only by
+// their label (Outlook on the web, custom sites). interceptor.js holds the same line.
+// shortcut: a Send button in a language missing here is not recognised on a click, add its word.
+const SEND_LABEL = /^[^\p{L}\d]*(?:(?:senden|absenden|versenden|verzenden|verstuur|versturen|envoyer|enviar|envia|invia|trimite|trimiteți|wyślij|odeslat|odoslať|pošalji|pošlji|küldés|lähetä|skicka|saada|sūtīt|nosūtīt|siųsti|gönder|надіслати|відправити|адправіць|изпрати|изпращане|пошаљи|испрати|αποστολή|שליחה|שלח|إرسال|ارسال|gửi|kirim|hantar|भेजें|পাঠান|அனுப்பு|გაგზავნა|ուղարկել)(?!\p{L})|отправить|送信|发送|發送|传送|傳送|보내기|전송|ส่ง)|(?:(?<!\p{L})(?:senden|absenden|versenden|verzenden|verstuur|versturen|envoyer|enviar|envia|invia|trimite|trimiteți|wyślij|odeslat|odoslať|pošalji|pošlji|küldés|lähetä|skicka|saada|sūtīt|nosūtīt|siųsti|gönder|надіслати|відправити|адправіць|изпрати|изпращане|пошаљи|испрати|αποστολή|שליחה|שלח|إرسال|ارسال|gửi|kirim|hantar|भेजें|পাঠান|அனுப்பு|გაგზავნა|ուղարկել)|отправить|送信|发送|發送|传送|傳送|보내기|전송|ส่ง)[^\p{L}]*$/u;
 
 // Webmail toolbars (SnappyMail, Roundcube) make Send an <a class="btn">, not a <button>.
 function buttonOf(el) {
@@ -566,9 +608,9 @@ function isSendButton(el) {
   const text = target.matches('button,[role="button"],a') ? (target.textContent || '').trim().slice(0, 40) : '';
   const label = (target.getAttribute('aria-label') || target.getAttribute('title') || target.getAttribute('data-tooltip') || text).toLowerCase();
   // A link's text can be a whole chat-list entry ("…can you send me…"): its label must start with Send.
-  const sendRe = target.matches('a:not([role="button"])') ? /^[^\p{L}\d]*(?:send\b|отправить)/u : /\bsend\b|^отправить/;
+  const words = target.matches('a:not([role="button"])') ? label.match(/^[^\p{L}\d]*\p{L}+/u)?.[0] || '' : label;
   // "send" must appear but not as "send a/an <noun>" (e.g. "Send a gift", "Send an image")
-  if (sendRe.test(label) && !/\bsend\s+an?\s/i.test(label)) return true;
+  if ((/\bsend\b/.test(words) || SEND_LABEL.test(words)) && !/\bsend\s+an?\s/i.test(label)) return true;
   // Forms and comment boxes on custom sites label it Submit, Post, Reply…, often on a
   // type=button that sends with fetch, so no submit event follows.
   const rule = getActivePlatformRule();
@@ -577,58 +619,77 @@ function isSendButton(el) {
 
 // ─── State ────────────────────────────────────────────────────────────────────
 
-let skipNext          = false; // prevent modal re-entry after we re-trigger send
-let pendingSend       = null;  // { editor, button|null, keyEvent|null, form|null, submitter|null }
-let scanInProgress    = false; // block concurrent scan/replace cycles
 let settings          = null;  // cached settings
 let lastFocusedEditor = null;  // last editor that had focus — fallback for button clicks
 let allowNextUserSend = null;  // { editor, text, expiresAt } — one real send after manual replay fallback
+let replaying         = false; // a send already checked is being replayed: let it through
 const pendingLexicalReplacements = new Map();
 const checkedSendEvents = new WeakSet();
 
+// The send being held, from the first finding to the replay (or the encryption of a selection):
+//   editor, scope          the field the send started from; the element of the whole composer
+//   button | keyEvent | form + submitter   how to send again; none of them: nothing is sent
+//   byUser                 a user's own press started it (needed to replace without asking)
+//   fields                 the composer's fields when they were last looked at
+//   kept                   what the user chose to send as it is
+// While it is set every other send waits. Cancel clears it, and work still running for it stops at
+// the next `op !== pendingSend`.
+let pendingSend = null;
+let lastOpId = 0;
+
+function newOperation(parts) {
+  return { id: ++lastOpId, button: null, keyEvent: null, form: null, submitter: null, scope: null, byUser: false, fields: [], kept: new Set(), ...parts };
+}
+
 // Our own footer line ("One-time view of secrets: <url>", bold on Discord) is blanked to the same
-// length before scanning, so offsets stay valid and text typed after it is still scanned.
-const FOOTER_LINE_RE = /^(?:\*\*)?One-time view(?: of secrets)?:(?:\*\*)?[ \t]+https?:\/\/\S+[ \t]*$/gm;
+// length before scanning, so text typed after it is still scanned. Only a real note link counts: any
+// other address behind that label is scanned.
+const FOOTER_RE = /(?:\*\*)?One-time view(?: of secrets)?:(?:\*\*)?\s+https?:\/\/[^\s\/?#@]+\/\?p=[\w-]{22}(?:&pin=[\w-]{43})?#[\w-]{43}(?![\w-])/g;
 
 function maskSecNoteFooter(text) {
-  return text.replace(FOOTER_LINE_RE, line => ' '.repeat(line.length));
+  return text.replace(FOOTER_RE, line => ' '.repeat(line.length));
 }
 
-function getFooterForEditor(editor, url) {
-  if (isDiscordEditor(editor)) return '\n**One-time view of secrets:** ' + url;
-  return '\nOne-time view of secrets: ' + url;
-}
+// One press on a button is several events, each of which asks: a text is scanned once.
+let scans = new WeakMap(); // editor → { text, found }; new settings start it over
 
 function getEditorSecrets(editor) {
   const text = getEditorText(editor);
   if (!text || !text.trim()) return [];
-  return findSecrets(maskSecNoteFooter(text), settings?.enabledPatterns, settings);
-}
-
-function editorWithSecretsInSameOriginFrames() {
-  return pickEditorWithSecrets([...document.querySelectorAll('iframe')].flatMap(f => {
-    try { return [...(f.contentDocument?.querySelectorAll(getActiveEditorQuery()) || [])]; } catch { return []; }
-  }));
-}
-
-function pickEditorWithSecrets(nodes) {
-  return pickBestEditor([...nodes].map(resolveEditorElement).filter(ed => ed && getEditorSecrets(ed).length));
-}
-
-// Mail composers send To, Subject and body together, and the field focused last (Subject) is often
-// not the one holding the secret: look at every field the editor shares a container with the button.
-function composerEditorWithSecrets(editor, button) {
-  if (!editor || getEditorSecrets(editor).length) return editor;
-  for (let el = button; el && el !== document.body; el = el.parentElement) {
-    if (el.contains(editor)) {
-      // The body may be in a same-origin iframe of the composer (Proton's RoosterJS, TinyMCE).
-      const frameEditors = [...el.querySelectorAll('iframe')].flatMap(f => {
-        try { return [...(f.contentDocument?.querySelectorAll(getActiveEditorQuery()) || [])]; } catch { return []; }
-      });
-      return pickEditorWithSecrets([...el.querySelectorAll(getActiveEditorQuery()), ...frameEditors]) || editor;
-    }
+  if (scans.get(editor)?.text !== text) {
+    scans.set(editor, { text, found: findSecrets(maskSecNoteFooter(text), settings?.enabledPatterns, settings) });
   }
-  return editor;
+  return scans.get(editor).found;
+}
+
+// Text that could not be checked changes with every edit around it, so the choice about it is kept by kind.
+const findingKey = s => (s.id === UNSCANNED ? s.id : s.value);
+
+// The editors in an element, also in its same-origin iframes (Proton's RoosterJS, TinyMCE).
+function editorsIn(root) {
+  const query = getActiveEditorQuery();
+  const nodes = [...root.querySelectorAll('iframe')].flatMap(f => {
+    try { return [...(f.contentDocument?.querySelectorAll(query) || [])]; } catch { return []; }
+  });
+  return [...root.querySelectorAll(query), ...(root.tagName === 'FORM' ? root.elements : []), ...nodes].map(resolveEditorElement).filter(Boolean);
+}
+
+// A mail's To, Subject and body, or a form's fields, are sent together: the element around the
+// field and the Send button (null: the field is all there is).
+function composerScope(editor, button) {
+  const around = new Set();
+  for (let el = editor; el && !isPageBody(el); el = parentOf(el)) around.add(el);
+  for (let el = button; el && !isPageBody(el); el = parentOf(el)) if (around.has(el)) return el;
+  return mailComposer(editor);
+}
+
+// Everything the held send would send. Looked up again each time: apps render their fields anew.
+function composerFindings(op) {
+  const fields = [...new Set(op.scope ? editorsIn(op.scope) : [])];
+  if (!fields.includes(op.editor)) fields.push(op.editor); // in a shadow root
+  op.fields = fields.filter(f => !fields.some(other => other !== f && other.contains(f)));
+  const seen = new Set();
+  return op.fields.flatMap(getEditorSecrets).filter(s => !seen.has(findingKey(s)) && seen.add(findingKey(s)));
 }
 
 function updateDiscordEditorSensitivity(editor) {
@@ -656,28 +717,14 @@ function markNextUserSend(editor) {
   }
 }
 
-// The user's re-send after "Secure & Send" passes only while the composer still holds what was
-// secured: a secret typed meanwhile is scanned like any other.
-function allowedUserSendMatches(editor) {
-  if (!allowNextUserSend) return false;
-  const { editor: allowedEditor, text, expiresAt } = allowNextUserSend;
-  if (editor !== allowedEditor || !allowedEditor.isConnected || Date.now() > expiresAt) return false;
-  const currentText = getEditorText(editor);
-  // Slate/React may revert our {SC:} replacement after we stored the text.
-  // When that happens the stored text has our placeholders but the editor reverted —
-  // the fetch interceptor (pendingFetchReplace) protects the outgoing payload, so allow through.
-  return currentText === text || (text.includes('{SC:') && !currentText.includes('{SC:'));
-}
-
-function consumeAllowedUserSend(editor) {
-  if (!allowNextUserSend) return false;
-  const { editor: allowedEditor, expiresAt } = allowNextUserSend;
-  if (!allowedEditor?.isConnected || Date.now() > expiresAt) {
-    allowNextUserSend = null;
-    return false;
-  }
-  if (editor !== allowedEditor) return false;
-  const ok = allowedUserSendMatches(editor);
+// The user's re-send after the dialog passes only while the composer holds exactly the text decided
+// on; anything else, also an editor that took back the original text, is scanned like any message.
+// `use`: this event is the send itself (a press on a button has several events before its click).
+function isAllowedUserSend(editor, use) {
+  const pass = allowNextUserSend;
+  if (!pass || pass.editor !== editor) return false;
+  const ok = Date.now() < pass.expiresAt && getEditorText(editor) === pass.text;
+  if (ok && !use) return true;
   // The page-world interceptor holds its own one-time pass; a changed text withdraws it too.
   if (!ok) delete editor.dataset.secnoteAllowSendOnce;
   allowNextUserSend = null;
@@ -685,23 +732,11 @@ function consumeAllowedUserSend(editor) {
   return ok;
 }
 
-function shouldUseManualSendFallback({ editor }) {
-  // Discord (Slate): Slate may revert our DOM replacement, but the fetch interceptor
-  // (pendingFetchReplace) catches the outgoing JSON body and protects it even when the
-  // editor reverts. Manual send ensures the user's trusted Enter re-reads Slate's model.
-  // WhatsApp (Lexical): a synthetic immediate re-send can race the editor model and
-  // send stale/plaintext content. Leave the secured text visible and let the next
-  // trusted user send go through.
-  return !!(editor && (isDiscordEditor(editor) || isWhatsAppEditor(editor)));
-}
-
-function finishWithManualSendFallback(editor) {
-  scanInProgress = false;
-  hideButtonProgress();
-  pendingSend = null;
-  focusEditor(editor);
-  markNextUserSend(editor);
-  showManualSendHint(editor);
+// Discord (Slate) and WhatsApp (Lexical) can send stale text from their model on a synthetic
+// re-send that follows a replacement at once: the text stays in the composer and the user's own
+// next Enter or click sends it.
+function needsManualSend(editor) {
+  return isDiscordEditor(editor) || isWhatsAppEditor(editor);
 }
 
 function safeSend(msg) {
@@ -713,6 +748,7 @@ function safeSend(msg) {
 
 async function loadSettings() {
   settings = await safeSend({ action: 'getSettings' }).catch(() => null);
+  scans = new WeakMap();
   // Switched off in Settings: drop the flags that make interceptor.js hold a send back.
   if (!isActiveSite()) {
     document.querySelectorAll('[data-secnote-sensitive="1"]').forEach(el => { el.dataset.secnoteSensitive = '0'; });
@@ -725,100 +761,99 @@ async function loadSettings() {
   }
 }
 loadSettings();
-// Sites switched on or off in Settings take effect in open tabs without a reload.
-chrome.storage?.onChanged?.addListener((_, area) => { if (area === 'sync') loadSettings(); });
-
 // ─── Re-trigger send after text replacement ───────────────────────────────────
 
 // Apps act at different points of a press: Gmail's buttons on mouseup after mousedown, Telegram
 // Web A's attachment Send on mousedown, most others on click. A replay goes through all of them.
-let replayingPress = false;
-
 function pressButton(btn) {
   const init = { bubbles: true, cancelable: true, composed: true, view: window, button: 0 };
   const pointer = { ...init, pointerType: 'mouse', isPrimary: true };
-  replayingPress = true;
-  try {
+  replay(() => {
     btn.dispatchEvent(new PointerEvent('pointerdown', { ...pointer, buttons: 1 }));
     btn.dispatchEvent(new MouseEvent('mousedown', { ...init, buttons: 1 }));
     btn.dispatchEvent(new PointerEvent('pointerup', pointer));
     btn.dispatchEvent(new MouseEvent('mouseup', init));
     btn.click();
-  } finally {
-    replayingPress = false;
-  }
+  });
 }
 
-function retriggerSend() {
-  scanInProgress = false;
-  hideButtonProgress();
-  if (!pendingSend) return;
-  const { button, editor, keyEvent, form, submitter } = pendingSend;
-  pendingSend = null;
+// The app acts on these events (also a form's submit event) before the call returns.
+function replay(act) {
+  replaying = true;
+  try { act(); } finally { replaying = false; }
+}
 
-  if (shouldUseManualSendFallback({ editor, button, keyEvent, form })) {
-    // Discord's submit path can use cached React/Slate state even after the editor
-    // DOM is replaced. Leave the secured text in place and allow the user's next
-    // real Enter/click to pass through without rescanning.
-    finishWithManualSendFallback(editor);
+// The whole keystroke: some composers send on keypress (React onKeyPress, chatscope) or check
+// keyCode/which === 13 (jQuery-era apps).
+function pressEnter(editor, { ctrlKey, metaKey }) {
+  const init = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, ctrlKey, metaKey,
+    bubbles: true, cancelable: true, composed: true }; // composed: out of a shadow root, like a real key
+  replay(() => {
+    if (editor.dispatchEvent(new KeyboardEvent('keydown', init))) {
+      editor.dispatchEvent(new KeyboardEvent('keypress', { ...init, charCode: 13 }));
+    }
+    editor.dispatchEvent(new KeyboardEvent('keyup', init));
+  });
+}
+
+function endOperation() {
+  pendingSend = null;
+  hideButtonProgress();
+}
+
+// Sends what the user decided on. Everything that goes out is looked at once more first: another
+// field, or an edit made while the note was created, may hold a secret nobody has decided on.
+function finishSend(op) {
+  if (op !== pendingSend) return;
+  if (!op.editor.isConnected) { endOperation(); showManualSendHint(null, 'The message field was closed. Nothing was sent.'); return; }
+  const findings = composerFindings(op);
+  if (findings.some(s => !op.kept.has(findingKey(s)))) { showModal(op, findings); return; }
+  endOperation();
+  const { editor, button, keyEvent, form, submitter } = op;
+  if (!button && !keyEvent && !form) return; // Scan tab: the user sends
+  if (!op.secured) armFallback(null); // sent as typed: also what a link was made for a moment ago
+
+  if (needsManualSend(editor)) {
+    focusEditor(editor);
+    markNextUserSend(editor);
+    showManualSendHint(editor, op.secured ? undefined : 'Not secured. Press Enter or Send again to send it as typed.');
+    return;
+  }
+  // The user approved the text as it was; what they typed since is not ready to go.
+  if (op.edited) {
+    focusEditor(editor);
+    showManualSendHint(editor, 'Secured, not sent: the text changed meanwhile. Send it again.');
     return;
   }
 
-  // Allow interceptor.js (MAIN world) to pass through the programmatic re-send.
-  // interceptor.js has its own click listener that re-checks secnoteSensitive — it doesn't
-  // share bridge.js's skipNext flag. Without this, non-Discord platforms loop: interceptor
-  // re-blocks the re-triggered click → secnote-guard-send-blocked fires → handlePageGuardSend
-  // → triggerScan → second modal.
-  if (editor && isGuardedChatEditor(editor)) {
-    editor.dataset.secnoteAllowSendOnce = '1';
-  }
-
-  if (form) {
-    try {
-      if (typeof form.requestSubmit === 'function') {
-        skipNext = true;
-        if (submitter && submitter.form === form) form.requestSubmit(submitter);
-        else form.requestSubmit();
-        queueMicrotask(() => { if (skipNext) skipNext = false; });
-      } else {
-        HTMLFormElement.prototype.submit.call(form);
-      }
-    } catch {
-      skipNext = false;
-      HTMLFormElement.prototype.submit.call(form);
-    }
-  } else if (button) {
-    pressButton(button);
-  } else if (editor && keyEvent) {
-    const parentOrigin = window !== window.top ? getParentOrigin() : null;
-    if (parentOrigin) {
+  // interceptor.js (page world) holds a send of its own accord while the editor is marked.
+  const marked = isGuardedChatEditor(editor);
+  if (marked) editor.dataset.secnoteAllowSendOnce = '1';
+  try {
+    if (form) {
+      replay(() => form.requestSubmit(submitter?.form === form ? submitter : null));
+    } else if (button) {
+      pressButton(button);
+    } else if (window !== window.top && getParentOrigin()) {
       // An editor frame of the page: ask the parent frame to re-trigger (it owns the send button)
-      window.parent.postMessage({ __secnote: 'retriggerSend', keyEvent }, parentOrigin);
+      window.parent.postMessage({ __secnote: 'retriggerSend' }, getParentOrigin());
     } else {
       // Prefer clicking the send button — synthetic KeyboardEvents have isTrusted=false and
       // frameworks like Discord's Slate plugin reject them for the send action. A programmatic
       // button.click() is accepted by React regardless of isTrusted.
       // querySelectorAll + find(isSendButton) ensures we never accidentally click a button
       // that merely contains the word "Send" (e.g. Discord's "Send a gift" button).
-      const btn = findSendButtonNear(editor) ||
-        [...document.querySelectorAll(SEND_BTN_SELECTORS.join(','))].find(isSendButton) || null;
-      if (btn) {
-        pressButton(btn);
-      } else {
-        // The whole keystroke: some composers send on keypress (React onKeyPress, chatscope) or
-        // check keyCode/which === 13 (jQuery-era apps).
-        skipNext = true;
-        const init = { key: keyEvent.key, code: 'Enter', keyCode: 13, which: 13, ctrlKey: keyEvent.ctrlKey,
-          metaKey: keyEvent.metaKey, shiftKey: keyEvent.shiftKey, bubbles: true, cancelable: true, composed: true }; // composed: out of a shadow root, like a real key
-        if (editor.dispatchEvent(new KeyboardEvent('keydown', init))) {
-          editor.dispatchEvent(new KeyboardEvent('keypress', { ...init, charCode: 13 }));
-        }
-        editor.dispatchEvent(new KeyboardEvent('keyup', init));
-      }
-      queueMicrotask(() => { if (skipNext) skipNext = false; });
+      const btn = findSendButtonNear(editor) || firstSendButton();
+      if (btn) pressButton(btn);
+      else pressEnter(editor, keyEvent);
     }
+  } finally {
+    if (marked) delete editor.dataset.secnoteAllowSendOnce;
   }
-  // Manual scan (button=null, keyEvent=null, form=null): text replaced, user sends manually
+}
+
+function firstSendButton() {
+  return [...document.querySelectorAll(SEND_BTN_SELECTORS.join(','))].find(isSendButton) || null;
 }
 
 // ─── Cross-frame message handling ────────────────────────────────────────────
@@ -838,7 +873,7 @@ window.addEventListener('message', async e => {
   if (e.data.__secnote === 'retriggerSend' && window === window.top) {
     if (![...document.querySelectorAll('iframe')].some(f => f.contentWindow === e.source)) return;
     if (!isActiveSite()) return;
-    const btn = [...document.querySelectorAll(SEND_BTN_SELECTORS.join(','))].find(isSendButton) || null;
+    const btn = firstSendButton();
     if (btn) pressButton(btn);
   }
 });
@@ -846,13 +881,18 @@ window.addEventListener('message', async e => {
 // ─── Manual scan from popup (works on any site, not gated by isActiveSite) ───
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  // Sites switched on or off in Settings take effect in open tabs without a reload.
+  if (msg.action === 'settingsChanged') loadSettings();
+  // Only a frame that is guarded answers.
+  if (msg.action === 'guardStatus' && settings && isActiveSite()) sendResponse({ active: true });
   if (msg.action === 'encryptSelection') {
     encryptSelection().then(sendResponse, err => sendResponse({ success: false, error: err?.message || 'Unknown error' }));
     return true;
   }
   // The service worker's share of the work for this tab's note (see solvePoW in background.js).
   if (msg.action === 'solvePow') {
-    solvePowNonces(Uint8Array.from(msg.salt), msg.init).then(n => sendResponse(Array.from(n)), () => sendResponse(null));
+    solvePowNonces(Uint8Array.from(msg.salt), msg.init, () => pendingSend?.id !== msg.opId)
+      .then(n => sendResponse(Array.from(n)), err => sendResponse({ error: err.message }));
     return true;
   }
   if (msg.action === 'manualScan') {
@@ -861,9 +901,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       (lastFocusedEditor?.isConnected ? lastFocusedEditor : null) ||
       pickBestEditor(document.querySelectorAll(getActiveEditorQuery())) ||
       findEditorInSameOriginFrames();
-    if (editor) {
-      triggerScan(editor, null, null);
-    }
+    if (!editor) return;
+    const op = newOperation({ editor, byUser: true });
+    const findings = composerFindings(op);
+    if (findings.length && !pendingSend) holdSend(op, findings);
+    sendResponse({ found: findings.length }); // a frame without a message field leaves the answer to the others
   }
 });
 
@@ -1012,10 +1054,10 @@ function loadAppIcon(img) {
   }).catch(() => {});
 }
 
-function buildModalHTML(secrets, defaultTtl) {
+function buildModalHTML(secrets, defaultTtl, kept) {
   const items = secrets.map((s, i) => `
     <li class="secret-item" data-idx="${i}">
-      <input type="checkbox" id="s${i}" checked>
+      <input type="checkbox" id="s${i}"${kept.has(findingKey(s)) ? '' : ' checked'}>
       <label class="secret-meta" for="s${i}">
         <span class="secret-type">${escHtml(s.type)}</span>
         <span class="secret-value">${escHtml(s.maskedValue || maskValue(s.value))}</span>
@@ -1068,9 +1110,14 @@ function escHtml(s) {
     .replace(/'/g, '&#39;');
 }
 
-function showModal(secrets, editor, targetDoc = document, error = null) {
+function showModal(op, secrets, error = null) {
   hideModal();
-  const ttl = settings?.ttl ?? 86400;
+  hideButtonProgress();
+  const { editor } = op;
+  const ttl = op.ttl ?? settings?.ttl ?? 86400;
+  // A send from a composer in a same-origin iframe: the dialog covers the page, not the frame.
+  let targetDoc = document;
+  try { if (window !== window.top && window.parent?.document) targetDoc = window.parent.document; } catch {}
 
   modalHost = targetDoc.createElement('div');
   modalHost.id = 'secnote-guard-host';
@@ -1081,7 +1128,7 @@ function showModal(secrets, editor, targetDoc = document, error = null) {
   (pageModal || targetDoc.documentElement).appendChild(modalHost);
 
   const shadow = modalHost.attachShadow({ mode: 'open' });
-  shadow.innerHTML = `<style>${MODAL_CSS}</style>${buildModalHTML(secrets, ttl)}`;
+  shadow.innerHTML = `<style>${MODAL_CSS}</style>${buildModalHTML(secrets, ttl, op.kept)}`;
 
   const overlay     = shadow.getElementById('overlay');
   const closeBtn    = shadow.getElementById('closeBtn');
@@ -1095,7 +1142,13 @@ function showModal(secrets, editor, targetDoc = document, error = null) {
   const checkboxes  = [...shadow.querySelectorAll('.secrets-list input[type=checkbox]')];
   loadAppIcon(shadow.getElementById('appIcon'));
 
-  const cancelScan = () => { scanInProgress = false; pendingSend = null; hideButtonProgress(); hideModal(); focusEditor(editor); };
+  // Work still running for this send stops: it is no longer the pending one.
+  const cancelScan = () => {
+    if (cancelBtn.disabled) return;
+    endOperation();
+    hideModal();
+    focusEditor(editor);
+  };
   overlay.addEventListener('click', e => { if (e.target === overlay) cancelScan(); });
   closeBtn.addEventListener('click', cancelScan);
   cancelBtn.addEventListener('click', cancelScan);
@@ -1110,67 +1163,31 @@ function showModal(secrets, editor, targetDoc = document, error = null) {
   modalKeyDoc = targetDoc;
   targetDoc.addEventListener('keydown', modalKeyHandler, true);
 
-  sendAsIs.addEventListener('click', () => {
+  // Only the user decides: the dialog's shadow root is open to the page, and a script there could
+  // send the raw text, or click Secure itself and read the server address from the inserted link.
+  const decide = selected => {
+    op.kept = new Set(secrets.filter(s => !selected.includes(s)).map(findingKey));
+  };
+  sendAsIs.addEventListener('click', e => {
+    if (!e.isTrusted) return;
+    decide([]);
     hideModal();
-    retriggerSend();
+    finishSend(op);
   });
 
-  // Only the user may create notes: the dialog's shadow root is open to the page, and a script
-  // there could click Secure itself and read the server address from the inserted link.
   secureBtn.addEventListener('click', async e => {
     if (!e.isTrusted) return;
-    const selectedIndices = checkboxes.reduce((acc, cb, i) => {
-      if (cb.checked) acc.push(i);
-      return acc;
-    }, []);
+    const selected = secrets.filter((_, i) => checkboxes[i].checked);
+    decide(selected);
+    if (selected.length === 0) { hideModal(); finishSend(op); return; }
 
-    if (selectedIndices.length === 0) { retriggerSend(); hideModal(); return; }
-
-    secureBtn.disabled = sendAsIs.disabled = cancelBtn.disabled = closeBtn.disabled = true;
-    progress.classList.add('visible');
+    secureBtn.disabled = sendAsIs.disabled = true;
     errorBox.classList.remove('visible');
-
-    const chosenTtl = parseInt(shadow.querySelector('input[name=ttl]:checked')?.value || String(ttl), 10);
-    const selected = selectedIndices.map(i => secrets[i]);
-    const { numbered, bundleText } = buildBundle(selected, getEditorText(editor));
-
-    progressMsg.textContent = `Securing ${numbered.filter((s,i,a) => a.findIndex(x=>x.value===s.value)===i).length} secret(s)…`;
-
-    let resp;
-    try {
-      resp = await safeSend({ action: 'secureText', text: bundleText, ttl: chosenTtl });
-    } catch {
-      progress.classList.remove('visible');
-      errorBox.textContent = 'Extension was reloaded — please refresh this page.';
-      errorBox.classList.add('visible');
-      secureBtn.disabled = sendAsIs.disabled = cancelBtn.disabled = closeBtn.disabled = false;
-      return;
-    }
-
-    const failed = resp?.success ? null : (resp?.error || 'Unknown error');
-
-    progress.classList.remove('visible');
-
-    if (failed) {
-      errorBox.textContent = `Error: ${failed}`;
-      errorBox.classList.add('visible');
-      secureBtn.disabled = sendAsIs.disabled = cancelBtn.disabled = closeBtn.disabled = false;
-      return;
-    }
-
-    const replaced = await applyBundleToEditorAsync(editor, numbered, resp.url);
-    if (!replaced) {
-      progress.classList.remove('visible');
-      const detail = editor.dataset.secnoteLastReplaceError;
-      errorBox.textContent = detail
-        ? `Could not replace the secret in this composer (${detail}). The message was not sent.`
-        : 'Could not replace the secret in this composer. The message was not sent.';
-      errorBox.classList.add('visible');
-      secureBtn.disabled = sendAsIs.disabled = cancelBtn.disabled = closeBtn.disabled = false;
-      return;
-    }
-    hideModal();
-    setTimeout(retriggerSend, 80);
+    progressMsg.textContent = `Securing ${selected.length} secret(s)…`;
+    progress.classList.add('visible');
+    op.ttl = parseInt(shadow.querySelector('input[name=ttl]:checked')?.value || String(ttl), 10);
+    // Cancel works until the text is being replaced: half a replacement would be worse than either.
+    await secureAndSend(op, selected, () => { cancelBtn.disabled = closeBtn.disabled = true; });
   });
 }
 
@@ -1187,54 +1204,54 @@ function isEventFromExtensionUi(e) {
 
 // ─── Bundle helpers ───────────────────────────────────────────────────────────
 
-// Signal the MAIN-world interceptor to repair the next outgoing app payload.
-// Some chat apps send from an internal model, a worker, or a request body built
-// before our visible DOM update has fully propagated.
-// window.origin, not location.origin: in an about:blank composer frame (Proton) location.origin is
-// "null" while the document has its parent's origin, and postMessage to "null" throws.
-function postFetchReplace(numbered, url) {
-  try {
-    window.postMessage({
-      __secnote_fetch_replace: true,
-      numbered: numbered.map(s => ({ value: s.value, placeholder: s.placeholder })),
-      url,
-      host: getPlatformId(),
-    }, window.origin);
-  } catch {} // an opaque-origin frame; the replacement in the editor still runs
+// Arms the page-world interceptor: for a while it replaces these values in what the app sends. Some
+// chat apps send from an internal model, a worker, or a request body built before our change to the
+// editor has fully propagated. An event, not postMessage: it must be in place before the first edit,
+// as an editor can send in the middle of the replacement. Without a bundle it is off.
+function armFallback(bundle) {
+  window.dispatchEvent(new CustomEvent('secnote-fallback', {
+    detail: JSON.stringify(bundle && { pattern: bundle.pattern.source, placeholders: bundle.placeholders, url: bundle.url, chosen: !!bundle.secrets[0].chosen }),
+  }));
 }
 
-async function secureOne(value, ttl) {
-  return safeSend({ action: 'secureText', text: value, ttl });
+// How a character of a value can look in the editor or in an HTML body the app sends.
+const AS_HTML = { '&': '&(?:amp;)?', '<': '(?:<|&lt;)', '>': '(?:>|&gt;)', '"': '(?:"|&quot;|&#34;)', "'": "(?:'|&#39;|&apos;)" };
+
+// Finds every copy of the values, the longest first, so that a value inside a longer one is not cut
+// out of it. Whitespace matches any whitespace (a PEM block has other line breaks in a mail body
+// than in a textarea) and the tags between two lines of HTML. A code of digits only counts on its own:
+// not inside a longer number, and not in a placeholder.
+function valuePattern(secrets) {
+  const one = ({ value, chosen }) => {
+    const text = value.trim().split(/\s+/).map(word =>
+      word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[&<>"']/g, c => AS_HTML[c])).join('(?:\\s|&nbsp;|<[^<>]{0,200}>)+');
+    return /^\d+$/.test(value) && !chosen ? `((?<!\\d|\\{SC:)${text}(?!\\d))` : `(${text})`;
+  };
+  return new RegExp(secrets.map(one).join('|'), 'g');
 }
 
-// Assign sequential SC IDs, deduplicating by value, after any {SC:NNNN} already in the
-// message (an earlier secured part keeps its own link and numbers).
-// Returns secrets annotated with { scId, placeholder } plus the bundle text.
-function buildBundle(secrets, messageText = '') {
-  const valueToId = new Map();
+// Numbers the secrets after any {SC:NNNN} already in the message (an earlier secured part keeps its
+// own link and numbers). Returns the note's text and what replaces the values.
+function buildBundle(secrets, messageText) {
   let counter = Math.max(0, ...[...messageText.matchAll(/\{SC:(\d{4})\}/g)].map(m => Number(m[1])));
-  const numbered = secrets.map(s => {
-    if (!valueToId.has(s.value)) valueToId.set(s.value, ++counter);
-    const scId = String(valueToId.get(s.value)).padStart(4, '0');
-    return { ...s, scId, placeholder: `{SC:${scId}}` };
-  });
-  const seen = new Set();
-  const lines = [];
-  for (const s of numbered) {
-    if (!seen.has(s.value)) {
-      seen.add(s.value);
-      lines.push(`SC:${s.scId} [${s.type}]: ${s.value}`);
-    }
-  }
-  return { numbered, bundleText: lines.join('\n') };
+  const numbered = secrets.map(s => ({ ...s, scId: String(++counter).padStart(4, '0') }));
+  const longestFirst = [...numbered].sort((a, b) => b.value.length - a.value.length);
+  return {
+    noteText: numbered.map(s => `SC:${s.scId} [${s.type}]: ${s.value}`).join('\n'),
+    secrets,
+    pattern: valuePattern(longestFirst),
+    placeholders: longestFirst.map(s => `{SC:${s.scId}}`),
+    url: '',
+  };
 }
 
-function applyBundleToText(text, numberedSecrets, url, editor = null) {
-  const sorted = [...numberedSecrets].sort((a, b) => b.start - a.start);
-  for (const s of sorted) {
-    text = text.slice(0, s.start) + s.placeholder + text.slice(s.end);
-  }
-  return text.trimEnd() + getFooterForEditor(editor, url);
+function placeholderFor(bundle, groups) {
+  return bundle.placeholders[groups.findIndex(g => g !== undefined)];
+}
+
+function applyBundleToText(text, bundle, editor, footer) {
+  const out = text.replace(bundle.pattern, (_, ...groups) => placeholderFor(bundle, groups));
+  return footer ? out.trimEnd() + (editor.tagName === 'INPUT' ? ' ' : '\n') + footer : out;
 }
 
 function textToHtml(text) {
@@ -1256,12 +1273,11 @@ function selectEditorContents(editor) {
   return true;
 }
 
-function hasUnprotectedSecrets(editor, numberedSecrets) {
-  const current = getEditorText(editor);
-  return numberedSecrets.some(s => s.value && current.includes(s.value));
+function hasUnprotectedSecrets(editor, bundle) {
+  return getEditorText(editor).search(bundle.pattern) !== -1;
 }
 
-function dispatchModelReplacementEvents(editor, text) {
+function dispatchModelReplacementEvents(editor, text, bundle) {
   const doc = editor.ownerDocument || document;
   const win = doc.defaultView || window;
 
@@ -1282,9 +1298,9 @@ function dispatchModelReplacementEvents(editor, text) {
         clipboardData: data,
       });
       editor.dispatchEvent(paste);
-      if (getEditorText(editor).includes('{SC:')) {
+      if (isSecuredEditorText(editor, bundle)) {
         editor.dispatchEvent(new win.Event('input', { bubbles: true, composed: true }));
-        return true;
+        return;
       }
     }
   } catch {}
@@ -1301,7 +1317,6 @@ function dispatchModelReplacementEvents(editor, text) {
   }
 
   doc.dispatchEvent(new win.Event('selectionchange', { bubbles: true }));
-  return false;
 }
 
 function setVisibleContentEditableText(editor, text) {
@@ -1315,9 +1330,10 @@ function setVisibleContentEditableText(editor, text) {
   if (!editor.childNodes.length) editor.appendChild(doc.createElement('br'));
 }
 
-function isSecuredEditorText(editor, numberedSecrets) {
+// An empty composer is not a secured one.
+function isSecuredEditorText(editor, bundle) {
   const current = getEditorText(editor);
-  return current.includes('{SC:') && !hasUnprotectedSecrets(editor, numberedSecrets);
+  return bundle.placeholders.some(p => current.includes(p)) && !hasUnprotectedSecrets(editor, bundle);
 }
 
 // Lexical (WhatsApp Web, or any custom site) keeps its own model; interceptor.js updates it.
@@ -1421,7 +1437,7 @@ function restoreVisibleContent(editor, text) {
   catch { try { editor.focus(); } catch {} }
 }
 
-function replaceLexicalText(editor, text, numberedSecrets) {
+function replaceLexicalText(editor, text, bundle) {
   const originalText = getEditorText(editor);
 
   if (requestPageLexicalReplace(editor, text)) {
@@ -1438,10 +1454,10 @@ function replaceLexicalText(editor, text, numberedSecrets) {
   if (getEditorText(editor) !== originalText) {
     restoreVisibleContent(editor, originalText);
   }
-  return isSecuredEditorText(editor, numberedSecrets);
+  return isSecuredEditorText(editor, bundle);
 }
 
-async function replaceLexicalTextAsync(editor, text, numberedSecrets) {
+async function replaceLexicalTextAsync(editor, text, bundle) {
   const originalText = getEditorText(editor);
 
   if (await requestPageLexicalReplaceAsync(editor, text)) {
@@ -1451,7 +1467,7 @@ async function replaceLexicalTextAsync(editor, text, numberedSecrets) {
   if (getEditorText(editor) !== originalText) {
     restoreVisibleContent(editor, originalText);
   }
-  return isSecuredEditorText(editor, numberedSecrets);
+  return isSecuredEditorText(editor, bundle);
 }
 
 // Discord's Slate textbox may lack data-slate-editor.
@@ -1460,7 +1476,7 @@ function isSlateEditor(editor) {
     (editor.getAttribute('role') === 'textbox' && (editor.className || '').toLowerCase().includes('slatetextarea'));
 }
 
-function replaceContentEditableText(editor, text, numberedSecrets = []) {
+function replaceContentEditableText(editor, text, bundle) {
   const doc = editor.ownerDocument || document;
   const win = doc.defaultView || window;
   const lines = text.split('\n');
@@ -1470,18 +1486,18 @@ function replaceContentEditableText(editor, text, numberedSecrets = []) {
   // stale internal selection, so replacement is delegated to interceptor.js in
   // the page world where the Lexical editor object is reachable.
   if (editor.getAttribute('data-lexical-editor') === 'true' || isWhatsAppEditor(editor)) {
-    return replaceLexicalText(editor, text, numberedSecrets);
+    return replaceLexicalText(editor, text, bundle);
   }
 
   if (!selectEditorContents(editor)) {
     editor.textContent = text;
     editor.dispatchEvent(new win.Event('input', { bubbles: true, composed: true }));
-    return !hasUnprotectedSecrets(editor, numberedSecrets);
+    return !hasUnprotectedSecrets(editor, bundle);
   }
 
   if (isPasteModelEditor(editor)) {
-    dispatchModelReplacementEvents(editor, text);
-    if (getEditorText(editor).includes('{SC:')) return !hasUnprotectedSecrets(editor, numberedSecrets);
+    dispatchModelReplacementEvents(editor, text, bundle);
+    if (isSecuredEditorText(editor, bundle)) return true;
     selectEditorContents(editor);
   }
 
@@ -1495,7 +1511,7 @@ function replaceContentEditableText(editor, text, numberedSecrets = []) {
       bubbles: true, cancelable: true, composed: true, inputType: 'insertReplacementText', data: text,
       targetRanges: [new win.StaticRange({ startContainer: editor, startOffset: 0, endContainer: editor, endOffset: editor.childNodes.length })],
     }));
-    return !hasUnprotectedSecrets(editor, numberedSecrets); // re-checked after Slate renders
+    return !hasUnprotectedSecrets(editor, bundle); // re-checked after Slate renders
   }
 
   let inserted = false;
@@ -1521,9 +1537,9 @@ function replaceContentEditableText(editor, text, numberedSecrets = []) {
   // paste is only the fallback: an app that handles paste itself can empty the composer a moment
   // later (Gemini reads the system clipboard, not the synthetic one), and an empty composer is
   // not a secured one.
-  if (!inserted || !isSecuredEditorText(editor, numberedSecrets)) dispatchModelReplacementEvents(editor, text);
+  if (!inserted || !isSecuredEditorText(editor, bundle)) dispatchModelReplacementEvents(editor, text, bundle);
 
-  return isSecuredEditorText(editor, numberedSecrets);
+  return isSecuredEditorText(editor, bundle);
 }
 
 // Apply bundle replacements to a contenteditable editor.
@@ -1535,19 +1551,17 @@ function replaceContentEditableText(editor, text, numberedSecrets = []) {
 //    beforeinput handler fires and updates its internal tree.  Use insertLineBreak (≡
 //    Shift+Enter) for the footer newline — insertParagraph (≡ Enter) would send the message.
 //
-//  • RoosterJS / generic contenteditable (ProtonMail…) — surgical TreeWalker replacement
+//  • RoosterJS / generic contenteditable (ProtonMail…) — replacement inside the DOM (replaceInDom)
 //    preserves HTML structure (signatures, quotes) and avoids the heavy change pipeline that
 //    causes "Editor is already disposed" on RoosterJS when full content is replaced.
 const FORMATTING = 'b,strong,i,em,u,s,a,ul,ol,blockquote,pre,code,img,table,h1,h2,h3,h4,[style]';
 
-function applyBundleToEditor(editor, numberedSecrets, url) {
+function applyBundleToEditor(editor, bundle, footer) {
+  const text = applyBundleToText(getEditorText(editor), bundle, editor, footer);
   if (!editor.isContentEditable) {
-    setEditorText(editor, applyBundleToText(getEditorText(editor), numberedSecrets, url, editor));
-    updateDiscordEditorSensitivity(editor);
-    return !hasUnprotectedSecrets(editor, numberedSecrets);
+    setEditorText(editor, text);
+    return !hasUnprotectedSecrets(editor, bundle);
   }
-
-  const doc = editor.ownerDocument;
 
   // ── Slate path ────────────────────────────────────────────────────────────────
   // data-slate-editor may be present with an empty value (falsy string) in newer
@@ -1563,99 +1577,159 @@ function applyBundleToEditor(editor, numberedSecrets, url) {
     // Any other plain-text composer may keep its own model that only sees typing-like edits
     // (Element's rich text composer); a mail body or formatted text keeps its formatting,
     // signature and quote with the text-node edit below.
-    (!isMailComposer(editor) && !editor.querySelector(FORMATTING));
-  if (isModelDrivenChatEditor) {
-    const replaced = replaceContentEditableText(editor, applyBundleToText(getEditorText(editor), numberedSecrets, url, editor), numberedSecrets);
-    updateDiscordEditorSensitivity(editor);
-    return replaced;
+    (!mailComposer(editor) && !editor.querySelector(FORMATTING));
+  if (isModelDrivenChatEditor) return replaceContentEditableText(editor, text, bundle);
+
+  // ── DOM path (RoosterJS, generic) ───────────────────────────────────────────
+  if (!replaceInDom(editor, bundle)) return false;
+  if (footer) {
+    const line = editor.ownerDocument.createElement('div');
+    line.textContent = footer;
+    editor.appendChild(line);
   }
-
-  // ── TreeWalker path (RoosterJS, generic) ─────────────────────────────────────
-  const replacements = new Map();
-  for (const s of numberedSecrets) {
-    if (!replacements.has(s.value)) replacements.set(s.value, s.placeholder);
-  }
-
-  // Snapshot text nodes before mutating — live DOM changes (e.g. MutationObserver in Quill)
-  // invalidate a live TreeWalker mid-walk and cause nodes to be skipped.
-  const walker = doc.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
-  const textNodes = [];
-  let node;
-  while ((node = walker.nextNode())) textNodes.push(node);
-
-  for (const textNode of textNodes) {
-    let v = textNode.nodeValue;
-    for (const [secret, placeholder] of replacements) {
-      if (v.includes(secret)) v = v.split(secret).join(placeholder);
-    }
-    if (v !== textNode.nodeValue) textNode.nodeValue = v;
-  }
-
-  const footer = doc.createElement('div');
-  footer.textContent = getFooterForEditor(editor, url).trim();
-  editor.appendChild(footer);
-
   editor.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText' }));
-  updateDiscordEditorSensitivity(editor);
-  return !hasUnprotectedSecrets(editor, numberedSecrets);
+  return !hasUnprotectedSecrets(editor, bundle);
 }
 
-async function applyBundleToEditorAsync(editor, numberedSecrets, url) {
-  // Arm the page-world network fallback before touching the editor: some editors (CKEditor 5)
-  // run the app's Enter handler for inserted line breaks and send mid-replacement.
-  postFetchReplace(numberedSecrets, url);
+// The text of an element as innerText shows it, with a line break at every <br> and block edge, and
+// the text node behind each part of it: a value can span lines (a PEM block) or formatting.
+function flattenText(root) {
+  const win = root.ownerDocument.defaultView || window;
+  const parts = [];
+  let text = '';
+  const breakLine = () => { if (text && !text.endsWith('\n')) text += '\n'; };
+  const visit = node => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      parts.push({ node, start: text.length });
+      text += node.data;
+    } else if (node.nodeType === Node.ELEMENT_NODE) {
+      if (node.tagName === 'BR') { text += '\n'; return; }
+      const block = !/^(?:inline|contents)/.test(win.getComputedStyle(node).display);
+      if (block) breakLine();
+      node.childNodes.forEach(visit);
+      if (block) breakLine();
+    }
+  };
+  root.childNodes.forEach(visit);
+  return { text, parts };
+}
+
+function replaceInDom(editor, bundle) {
+  const { text, parts } = flattenText(editor);
+  // All or nothing: a value that is shown but not found here leaves the text as it is.
+  const shown = getEditorText(editor);
+  if (bundle.secrets.map(s => valuePattern([s])).some(one => shown.search(one) !== -1 && text.search(one) === -1)) return false;
+  // From the last to the first: what is still to be replaced keeps its place.
+  for (const match of [...text.matchAll(bundle.pattern)].reverse()) {
+    const end = match.index + match[0].length;
+    const inside = parts.filter(p => p.start < end && p.start + p.node.length > match.index);
+    const first = inside[0];
+    const last = inside[inside.length - 1];
+    const range = editor.ownerDocument.createRange();
+    range.setStart(first.node, match.index - first.start);
+    range.setEnd(last.node, end - last.start);
+    range.deleteContents();
+    first.node.insertData(match.index - first.start, placeholderFor(bundle, match.slice(1)));
+  }
+  // The address behind a link (href, Gmail's data-saferedirecturl) can hold the value too.
+  for (const el of editor.querySelectorAll('*')) {
+    for (const { name, value } of [...el.attributes]) {
+      if (/^(?:id|class|style)$/.test(name)) continue;
+      let decoded = value;
+      try { decoded = decodeURIComponent(value); } catch {}
+      if (value.search(bundle.pattern) !== -1 || decoded.search(bundle.pattern) !== -1) el.removeAttribute(name);
+    }
+  }
+  return true;
+}
+
+async function applyBundleToEditorAsync(editor, bundle, footer) {
+  delete editor.dataset.secnoteLastReplaceError;
   let replaced;
-  if (editor?.isContentEditable && isLexicalEditor(editor)) {
-    const text = applyBundleToText(getEditorText(editor), numberedSecrets, url, editor);
-    replaced = await replaceLexicalTextAsync(editor, text, numberedSecrets) && !hasUnprotectedSecrets(editor, numberedSecrets);
-    updateDiscordEditorSensitivity(editor);
+  if (editor.isContentEditable && isLexicalEditor(editor)) {
+    replaced = await replaceLexicalTextAsync(editor, applyBundleToText(getEditorText(editor), bundle, editor, footer), bundle) &&
+      !hasUnprotectedSecrets(editor, bundle);
   } else {
-    if (editor?.isContentEditable) {
+    if (editor.isContentEditable) {
       // Model-driven editors pick up a programmatic DOM selection on the next selectionchange
       // task; inserting before that writes at the stale caret instead of replacing the text.
       focusEditor(editor);
       selectEditorContents(editor);
       await new Promise(r => setTimeout(r, 0));
     }
-    replaced = applyBundleToEditor(editor, numberedSecrets, url);
+    replaced = applyBundleToEditor(editor, bundle, footer);
     // Slate renders its model on a later frame; the DOM is then what the app sends.
-    for (let i = 0; !replaced && editor?.isContentEditable && isSlateEditor(editor) && i < 40; i++) {
+    for (let i = 0; !replaced && editor.isContentEditable && isSlateEditor(editor) && i < 40; i++) {
       await new Promise(r => setTimeout(r, 25));
-      replaced = !hasUnprotectedSecrets(editor, numberedSecrets);
+      replaced = !hasUnprotectedSecrets(editor, bundle);
     }
   }
-  if (!replaced) postFetchReplace([], ''); // disarm: the message is not sent
+  updateDiscordEditorSensitivity(editor);
   return replaced;
 }
 
-// ─── Auto-replace (no modal) ──────────────────────────────────────────────────
+// ─── Secure ───────────────────────────────────────────────────────────────────
 
-async function autoReplaceAll(editor, secrets) {
-  const ttl = settings?.ttl;
+// Makes one note of the chosen findings and puts their placeholders and the link into the
+// composer's fields. Returns false when the user cancelled meanwhile; throws the reason when it
+// did not work, and nothing may be sent then.
+async function secureFindings(op, secrets, onReplace = () => {}) {
+  const draft = op.fields.map(getEditorText);
+  const bundle = buildBundle(secrets, draft.join('\n'));
+  let resp;
+  try { resp = await safeSend({ action: 'secureText', text: bundle.noteText, ttl: op.ttl, opId: op.id }); }
+  catch { throw new Error('Extension was reloaded — please refresh this page.'); }
+  if (op !== pendingSend) return false;
+  if (!resp?.success) throw new Error(resp?.error || 'No response from the extension.');
+  bundle.url = resp.url;
 
-  try {
-    const { numbered, bundleText } = buildBundle(secrets, getEditorText(editor));
-    const resp = await secureOne(bundleText, ttl);
-    if (!resp?.success) {
-      showModal(secrets, editor, document, resp?.error || 'No response from the extension.');
-      return;
-    }
-    const replaced = await applyBundleToEditorAsync(editor, numbered, resp.url);
-    if (!replaced) {
-      hideButtonProgress();
-      scanInProgress = false;
-      pendingSend = null;
-      focusEditor(editor);
-      const detail = editor.dataset.secnoteLastReplaceError;
-      showManualSendHint(editor, detail ? `Secret was not replaced (${detail}).` : 'Secret was not replaced. Message not sent.');
-      return;
-    }
-    setTimeout(retriggerSend, 80);
-  } catch {
-    hideButtonProgress();
-    scanInProgress = false;
-    pendingSend = null;
+  // The user can go on typing while the note is made: work with the text as it is now, and touch
+  // nothing if a value is gone from it.
+  const now = op.fields.map(getEditorText);
+  op.edited = now.some((text, i) => text !== draft[i]);
+  const missing = secrets.some(s => !now.some(text => text.search(valuePattern([s])) !== -1));
+  if (missing || !op.fields.every(f => f.isConnected)) {
+    throw new Error('The text changed while the link was made. Nothing was replaced or sent.');
   }
+
+  onReplace();
+  const targets = op.fields.filter((_, i) => now[i].search(bundle.pattern) !== -1);
+  // The link goes next to the placeholders, but not into a Subject line when the body gets it. The
+  // body is first then: if it fails, the Subject is not left with a placeholder nobody has a link for.
+  const long = targets.filter(f => f.tagName !== 'INPUT');
+  targets.sort((a, b) => long.includes(b) - long.includes(a));
+  const footer = `${isDiscordEditor(op.editor) ? '**One-time view of secrets:**' : 'One-time view of secrets:'} ${bundle.url}`;
+  armFallback(bundle);
+  for (const field of targets) {
+    if (await applyBundleToEditorAsync(field, bundle, !long.length || long.includes(field) ? footer : '')) continue;
+    armFallback(null);
+    const detail = field.dataset.secnoteLastReplaceError;
+    throw new Error(`Could not replace the secret in this composer${detail ? ` (${detail})` : ''}. The message was not sent.`);
+  }
+  op.secured = true;
+  return true;
+}
+
+// Secures and sends; when that fails, the dialog shows why and what is left to decide.
+async function secureAndSend(op, secrets, onReplace) {
+  let error = null;
+  try {
+    if (!await secureFindings(op, secrets, onReplace)) return;
+  } catch (err) {
+    error = err?.message || 'Unknown error';
+  }
+  if (op !== pendingSend) return;
+  if (!error) {
+    hideModal();
+    setTimeout(finishSend, 80, op);
+    return;
+  }
+  const findings = composerFindings(op);
+  if (findings.length) { showModal(op, findings, error); return; }
+  hideModal();
+  endOperation();
+  focusEditor(op.editor);
+  showManualSendHint(op.editor, error);
 }
 
 // ─── Encrypt the selection (right-click → Encrypt selected text) ──────────────
@@ -1677,24 +1751,17 @@ async function encryptSelection() {
   const editor = resolveEditorElement(deepActiveElement());
   const value = editor ? selectedEditorText(editor) : '';
   if (!value) return { success: false, error: 'Select the text to encrypt in a message field first.' };
-  if (scanInProgress) return { success: false, error: 'SMP is busy, try again in a moment.' };
-  const text = getEditorText(editor);
-  const secrets = [];
-  for (let i = text.indexOf(value); i !== -1; i = text.indexOf(value, i + value.length)) {
-    secrets.push({ value, start: i, end: i + value.length, type: 'Selected text' });
-  }
-  if (!secrets.length) return { success: false, error: 'Select text within one paragraph.' };
-  scanInProgress = true;
+  if (pendingSend) return { success: false, error: 'SMP is busy, try again in a moment.' };
+  const secret = { value, type: 'Selected text', chosen: true };
+  if (getEditorText(editor).search(valuePattern([secret])) === -1) return { success: false, error: 'Select text within one paragraph.' };
+  const op = pendingSend = newOperation({ editor, fields: [editor], ttl: settings?.ttl });
   try {
-    const { numbered, bundleText } = buildBundle(secrets, text);
-    const resp = await secureOne(bundleText, settings?.ttl);
-    if (!resp?.success) return { success: false, error: resp?.error || 'No response from the extension.' };
-    if (!(await applyBundleToEditorAsync(editor, numbered, resp.url))) {
-      return { success: false, error: `The text was not replaced (${editor.dataset.secnoteLastReplaceError || 'editor refused'}).` };
-    }
+    await secureFindings(op, [secret]);
     return { success: true };
+  } catch (err) {
+    return { success: false, error: err.message };
   } finally {
-    scanInProgress = false;
+    if (op === pendingSend) pendingSend = null;
   }
 }
 
@@ -1704,7 +1771,7 @@ let progressHost = null;
 
 function showButtonProgress(button) {
   hideButtonProgress();
-  const ref = button || [...document.querySelectorAll(SEND_BTN_SELECTORS.join(','))].find(isSendButton) || null;
+  const ref = button || firstSendButton();
   if (!ref) return;
   const rect = ref.getBoundingClientRect();
 
@@ -1799,93 +1866,73 @@ function hideManualSendHint() {
 
 // ─── Core scan + intercept logic ──────────────────────────────────────────────
 
-function triggerScan(editor, button, keyEvent, form = null, submitter = null, precomputedSecrets = null) {
-  if (!editor) return;
-  if (scanInProgress) return; // drop extra presses while a cycle is running
-  const hasSendAction = !!(button || keyEvent || form);
-  pendingSend = { editor, button, keyEvent, form, submitter };
-
-  const text = getEditorText(editor);
-  if (!text || !text.trim()) {
-    if (hasSendAction) retriggerSend();
-    else pendingSend = null;
-    return;
-  }
-
-  // Strip our own footer before scanning so the SecNote URL (which contains
-  // high-entropy strings) never triggers another replacement cycle.
-  const secrets = precomputedSecrets ?? findSecrets(maskSecNoteFooter(text), settings?.enabledPatterns, settings);
-  if (secrets.length === 0) {
-    if (hasSendAction) retriggerSend();
-    else pendingSend = null;
-    return;
-  }
-
-  scanInProgress = true;
-  showButtonProgress(button);
-  if (settings?.autoReplace) {
-    autoReplaceAll(editor, secrets);
+// Holds a send whose text has findings: asks, or replaces them at once when the user chose that.
+function holdSend(op, findings) {
+  pendingSend = op;
+  if (settings?.autoReplace && op.byUser) {
+    showButtonProgress(op.button);
+    op.ttl = settings.ttl;
+    secureAndSend(op, findings);
   } else {
-    // A send from a composer in a same-origin iframe (Proton's body): the dialog covers the page,
-    // not the frame.
-    let targetDoc = document;
-    try { if (window !== window.top && window.parent?.document) targetDoc = window.parent.document; } catch {}
-    showModal(secrets, editor, targetDoc);
+    showModal(op, findings);
   }
 }
 
+// "Replace without asking" is for the user's own send. A page can make up key and click events (any
+// address with /owa/ in it runs this script) and would get notes made and see the server address.
+// Built-in apps re-dispatch the user's keys (Proton's body) or are held by interceptor.js, whose
+// notice is an event of the page too: a recent real press has to do there.
+function isUsersOwn(e) {
+  return !!navigator.userActivation?.isActive && (e.isTrusted || !!getActivePlatformRule()?.testHost);
+}
+
 // ─── Event interception ───────────────────────────────────────────────────────
+
+function hold(e) {
+  e.stopImmediatePropagation();
+  e.preventDefault();
+}
 
 function handleSendKeydown(e) {
   if (checkedSendEvents.has(e)) return;
   checkedSendEvents.add(e);
 
-  if (skipNext) { skipNext = false; return; }
-  if (!isSendKeyEvent(e)) return;
-  if (scanInProgress) { e.stopImmediatePropagation(); e.preventDefault(); return; }
+  if (replaying || !isSendKeyEvent(e)) return;
+  if (pendingSend) { hold(e); return; }
 
-  let editor = resolveEventEditor(e);
-  if (!editor) return;
-  if (consumeAllowedUserSend(editor)) return;
-  if (e.ctrlKey || e.metaKey) editor = composerEditorWithSecrets(editor, findSendButtonNear(editor));
-
-  const secrets = getEditorSecrets(editor);
-  if (secrets.length === 0) return;
-
-  e.stopImmediatePropagation();
-  e.preventDefault();
-
-  const keyEvent = { key: e.key, ctrlKey: e.ctrlKey, metaKey: e.metaKey, shiftKey: e.shiftKey };
-  // Enter in a single-line form field submits the form; a replayed key event would not.
-  const form = editor.tagName === 'INPUT' ? editor.form : null;
-  triggerScan(editor, null, keyEvent, form, null, secrets);
+  const editor = resolveEventEditor(e);
+  if (!editor || isAllowedUserSend(editor, true)) return;
+  // Enter in a single-line form field submits the form; a replayed key event would not (a mail's
+  // Subject can be in a form without the body: there the key goes to the app). In a chat Enter sends
+  // this editor; Ctrl/Cmd+Enter is how a mail or a form with several fields is sent.
+  const form = editor.tagName === 'INPUT' && !mailComposer(editor) ? editor.form : null;
+  const modified = e.ctrlKey || e.metaKey;
+  const op = newOperation({
+    editor, form, keyEvent: { ctrlKey: e.ctrlKey, metaKey: e.metaKey }, byUser: isUsersOwn(e),
+    scope: form || (modified ? composerScope(editor, findSendButtonNear(editor)) : null),
+  });
+  const findings = composerFindings(op);
+  if (findings.length === 0) return;
+  hold(e);
+  holdSend(op, findings);
 }
 
 window.addEventListener('keydown', handleSendKeydown, true);
 document.addEventListener('keydown', handleSendKeydown, true);
 
+// interceptor.js held a send back because the editor was marked. What is in it is looked up here:
+// the event comes from the page's world.
 function handlePageGuardSend(e) {
-  if (scanInProgress || !isActiveSite()) return;
+  if (pendingSend || !isActiveSite()) return;
   const editor = resolveEventEditor(e);
   if (!editor) return;
-  // Prefer secrets forwarded by interceptor.js (MAIN world) via event detail — this works
-  // even when bridge.js's own scan can't see the editor (e.g. Teams cross-origin iframe,
-  // hostname mismatch, or transient isolated-world detector unavailability).
-  let detailSecrets = null;
-  try {
-    detailSecrets = Array.isArray(e.detail?.secrets) && e.detail.secrets.length > 0
-      ? e.detail.secrets.map(s => ({ ...s }))
-      : null;
-  } catch {}
-  const secrets = detailSecrets ?? getEditorSecrets(editor);
   updateDiscordEditorSensitivity(editor);
-  if (secrets.length === 0) return;
-  const keyEvent = { key: 'Enter', ctrlKey: false, metaKey: false, shiftKey: false };
-  triggerScan(editor, null, keyEvent, null, null, secrets);
+  const op = newOperation({ editor, byUser: isUsersOwn(e), keyEvent: { ctrlKey: !!e.detail?.ctrlKey, metaKey: !!e.detail?.metaKey } });
+  const findings = composerFindings(op);
+  if (findings.length) holdSend(op, findings);
 }
 
 document.addEventListener('secnote-guard-send-blocked', handlePageGuardSend, true);
-document.addEventListener('secnote-guard-discord-send', handlePageGuardSend, true);
 
 document.addEventListener('input', e => {
   const editor = resolveEventEditor(e);
@@ -1895,75 +1942,74 @@ document.addEventListener('input', e => {
 // Gmail sends on mouseup, Telegram Web A's attachment dialog on mousedown and React Aria buttons on
 // pointerup, all before the click. So every event of a press on a send button whose composer holds
 // a secret is held back, and the dialog opens on its click, where the replay picks up.
+// A <div role=button> (Gmail) handles Enter and Space itself, no click follows: there the key press
+// is the one that opens the dialog.
+let lastUserPress = null; // { target, at } of the user's last click or key
+
 function handleSendButtonPress(e) {
-  if (replayingPress || isEventFromExtensionUi(e)) return;
-  const isClick = e.type === 'click';
-  if (!isClick && e.button !== 0) return;
-  if (isClick && skipNext) { skipNext = false; return; }
+  if (replaying || isEventFromExtensionUi(e)) return;
+  const isKey = e.type === 'keydown' || e.type === 'keyup';
   const target = eventTarget(e);
-  if (scanInProgress) {
-    if (isClick || isSendButton(target)) { e.stopImmediatePropagation(); e.preventDefault(); }
+  if (isKey && ((e.key !== 'Enter' && e.key !== ' ') || !target?.closest || target.closest(`button,a[href],input,textarea,select,summary,${CONTENTEDITABLE}`))) {
+    if (e.isTrusted && e.type === 'keydown') lastUserPress = { target, at: Date.now() };
     return;
   }
-  if (!getActivePlatformRule()) return;
-  if (!isSendButton(target)) return;
+  const opens = e.type === 'click' || e.type === 'keydown';
+  if (opens && e.isTrusted) lastUserPress = { target, at: Date.now() };
+  if (!opens && !isKey && e.button !== 0) return;
+  if (pendingSend) {
+    if ((e.type === 'click' && modalHost) || isSendButton(target)) hold(e);
+    return;
+  }
+  if (!getActivePlatformRule() || !isSendButton(target)) return;
 
   const button = buttonOf(target);
   // No composer next to the button: one in a same-origin child frame may hold the secret (it is
   // read directly; frames of other origins guard their own composers). If none does, the button
   // has no message behind it ("Send feedback", LinkedIn's "Send without a note") and works as usual.
-  const editor = composerEditorWithSecrets(findEditorNearButton(target), button) || editorWithSecretsInSameOriginFrames();
-
-  if (editor) {
-    // After "Secure & Send" on Discord (manual re-send path), allowNextUserSend is set: the
-    // user's re-send goes through if the text is still what was secured (checked on every event of
-    // the press, used up by its click).
-    if (allowNextUserSend?.editor === editor && (isClick ? consumeAllowedUserSend(editor) : allowedUserSendMatches(editor))) return;
-    const secrets = getEditorSecrets(editor);
-    if (secrets.length === 0) return;
-    e.stopImmediatePropagation();
-    e.preventDefault();
-    if (isClick) triggerScan(editor, button, null, null, null, secrets);
-  }
+  const near = findEditorNearButton(target);
+  const editor = near || pickBestEditor(editorsIn(document).filter(ed => ed.ownerDocument !== document && getEditorSecrets(ed).length));
+  if (!editor) return;
+  // After the dialog on Discord and WhatsApp: the user's own send (checked on every event of the
+  // press, used up by its click).
+  if (isAllowedUserSend(editor, opens)) return;
+  const op = newOperation({ editor, button, byUser: isUsersOwn(e), scope: near && composerScope(editor, button) });
+  const findings = composerFindings(op);
+  if (findings.length === 0) return;
+  hold(e);
+  if (opens) holdSend(op, findings);
 }
 
-for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'keydown', 'keyup']) {
   window.addEventListener(type, handleSendButtonPress, true);
 }
 
 window.addEventListener('submit', e => {
-  if (skipNext) { skipNext = false; return; }
-  if (scanInProgress) { e.stopImmediatePropagation(); e.preventDefault(); return; }
-  if (!isActiveSite()) return;
-
+  if (replaying) return;
+  if (pendingSend) { hold(e); return; }
   const form = e.target;
-  if (!form) return;
+  if (!isActiveSite() || form?.tagName !== 'FORM') return;
 
-  // The form's field that holds a secret (a subject line can sit next to the message body)
-  const editor = pickEditorWithSecrets(form.querySelectorAll(getActiveEditorQuery()));
+  // A form's fields go out together (a subject line can sit next to the message body).
+  const editor = pickBestEditor(editorsIn(form).filter(ed => getEditorSecrets(ed).length));
   if (!editor) return;
-
-  const secrets = getEditorSecrets(editor);
-  if (secrets.length === 0) return;
-
-  e.preventDefault();
-  e.stopImmediatePropagation();
-
-  triggerScan(editor, null, null, form, e.submitter || null, secrets);
+  // A submit event is trusted even when a script asked for it; the user's press in this form is not.
+  const pressed = lastUserPress && Date.now() - lastUserPress.at < 1000 && form.contains(lastUserPress.target);
+  const op = newOperation({ editor, form, submitter: e.submitter, scope: form, byUser: !!pressed });
+  hold(e);
+  holdSend(op, composerFindings(op));
 }, true);
 
 // Walk up from editor to find the nearest send button in the same composer container.
 function findSendButtonNear(editor) {
   let el = editor;
-  for (let i = 0; i < 15; i++) {
-    if (!el || el === document.body) break;
+  for (let i = 0; el && i < 20 && !isPageBody(el); i++, el = parentOf(el)) {
     for (const sel of SEND_BTN_SELECTORS) {
       try {
         const btn = el.querySelector(sel);
         if (btn && isSendButton(btn)) return btn;
       } catch {}
     }
-    el = el.parentElement;
   }
   return null;
 }

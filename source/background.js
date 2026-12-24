@@ -355,6 +355,7 @@ async function fetchJson(url, fetchOptions = {}, options = {}) {
     return { response, body };
   } catch (err) {
     if (err?.name === 'AbortError') throw new Error('request timed out');
+    if (err?.name === 'TypeError') throw new Error('could not reach the SecNote server. Check your connection and try again');
     throw err;
   } finally {
     clearTimeout(timer);
@@ -1107,9 +1108,16 @@ chrome.runtime.onStartup.addListener(() => {
 });
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName === 'sync' && changes.customRules) {
-    refreshCustomContentScripts().catch(() => {});
-  }
+  if (areaName !== 'sync') return;
+  if (changes.customRules) refreshCustomContentScripts().catch(() => {});
+  // The guards cannot watch the storage themselves (see setAccessLevel below).
+  chrome.tabs.query({}, tabs => {
+    for (const { id } of tabs) chrome.tabs.sendMessage(id, { action: 'settingsChanged' }).catch(() => {});
+  });
 });
+
+// Content scripts can read and write the extension's storage by default. A page that took over its
+// renderer would trust its own server's key there without asking the worker.
+chrome.storage.sync.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' }).catch(() => {});
 
 refreshCustomContentScripts().catch(() => {});

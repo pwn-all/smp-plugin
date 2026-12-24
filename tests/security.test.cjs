@@ -124,7 +124,7 @@ test('CWE-79 / CAPEC-63: HTML sinks are pinned (a new one must be reviewed and a
     const body = bridge.slice(bridge.indexOf(`function ${name}`), bridge.indexOf('\n}\n', bridge.indexOf(`function ${name}`)));
     const html = body.split('\n').filter(line => !/\.style\.\w+\s*=/.test(line)).join('\n'); // style values are not HTML
     for (const [, expr] of html.matchAll(/\$\{([^}]*)\}/g)) {
-      assert.match(expr, /^(?:escHtml\(.*|items|ttlOpts|n|n > 1 \? 's' : ''|v|l|v === defaultTtl \? ' checked' : ''|i|LOCK_SVG|CLOSE_SVG|UI_TOKENS)$/, `${name}: unescaped \${${expr}}`);
+      assert.match(expr, /^(?:escHtml\(.*|items|ttlOpts|n|n > 1 \? 's' : ''|v|l|v === defaultTtl \? ' checked' : ''|kept\.has\(findingKey\(s\)\) \? '' : ' checked'|i|LOCK_SVG|CLOSE_SVG|UI_TOKENS)$/, `${name}: unescaped \${${expr}}`);
     }
   }
 });
