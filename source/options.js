@@ -44,6 +44,8 @@ const ALL_PATTERNS = [
 ];
 
 const ALL_PATTERN_IDS = ALL_PATTERNS.map(p => p.id);
+// Settings saved before these two patterns existed lack them (background.js has the same rule).
+const PATTERNS_VERSION = 2;
 const AUTO_ENABLE_NEW_PATTERN_IDS = ['language_agnostic_credential', 'high_entropy_token'];
 const LEGACY_DEFAULT_PATTERN_IDS = ALL_PATTERN_IDS.filter(id => !AUTO_ENABLE_NEW_PATTERN_IDS.includes(id));
 
@@ -51,6 +53,7 @@ const DEFAULTS = {
   apiEndpoint:     'https://notes.pwn-all.com', // background.js DEFAULT_API_ENDPOINT
   ttl:             86400,
   enabledPatterns: ALL_PATTERN_IDS,
+  patternsVersion: 0,
   customRules:     [],
   pinPubkey:       true,
   autoReplace:     false,
@@ -59,11 +62,11 @@ const DEFAULTS = {
   disabledBuiltins: [],
 };
 
-function normalizeEnabledPatterns(enabled) {
+function normalizeEnabledPatterns(enabled, version) {
   if (!Array.isArray(enabled)) return ALL_PATTERN_IDS;
   const valid = enabled.filter(id => ALL_PATTERN_IDS.includes(id));
   const hadAllLegacyDefaults = LEGACY_DEFAULT_PATTERN_IDS.every(id => valid.includes(id));
-  if (hadAllLegacyDefaults) {
+  if (hadAllLegacyDefaults && !(version >= PATTERNS_VERSION)) {
     for (const id of AUTO_ENABLE_NEW_PATTERN_IDS) {
       if (!valid.includes(id)) valid.push(id);
     }
@@ -129,11 +132,6 @@ function customRuleInjectionMatches(pattern) {
   return matches;
 }
 
-function endpointPermissionOrigin(endpoint) {
-  const url = new URL(endpoint);
-  return `${url.protocol}//${url.host}/*`;
-}
-
 function uniqueOrigins(origins) {
   return [...new Set(origins.filter(Boolean))].sort();
 }
@@ -195,6 +193,16 @@ function storageSet(values) {
     const err = chrome.runtime.lastError;
     if (err) reject(new Error(err.message)); else resolve();
   }));
+}
+
+// One change at a time, also with the service worker, which takes the same lock: two that start from
+// the same old value would undo each other. Returns the new value.
+function updateStored(key, change) {
+  return navigator.locks.request('smp-settings', async () => {
+    const value = change((await storageGet({ [key]: [] }))[key]);
+    await storageSet({ [key]: value });
+    return value;
+  });
 }
 
 function normalizeApiEndpointSafe(raw) {
@@ -263,7 +271,15 @@ function renderKeyBadge() {
   $('keyPopActions').hidden = !pubkey;
 }
 
-$('apiEndpoint').addEventListener('input', renderKeyBadge);
+// What a test said, and the key it offers to trust, are about the server that was in the field then.
+let testRun = 0;
+$('apiEndpoint').addEventListener('input', () => {
+  testRun++;
+  hideTofuPanel();
+  $('testResult').textContent = '';
+  $('testResult').className = '';
+  renderKeyBadge();
+});
 
 $('keyCopyBtn').addEventListener('click', async () => {
   try {
@@ -276,10 +292,11 @@ $('keyCopyBtn').addEventListener('click', async () => {
 $('keyForgetBtn').addEventListener('click', async () => {
   const endpoint = normalizeApiEndpointSafe($('apiEndpoint').value);
   if (!endpoint) return;
-  await sendMessage({ action: 'removeTrustedKey', endpoint });
+  const resp = await sendMessage({ action: 'removeTrustedKey', endpoint });
   $('keyPop').hidePopover();
   await loadTrustedKeys();
-  showSaveStatus('Key forgotten: test the connection to trust the server again.');
+  if (resp?.success) showSaveStatus('Key forgotten: test the connection to trust the server again.');
+  else showSaveStatus(`The key is still trusted: ${resp?.error || 'no answer from the extension'}`, true);
 });
 
 // ─── TOFU panel ───────────────────────────────────────────────────────────────
@@ -288,6 +305,7 @@ let pendingTofu = null;
 
 function showTofuPanel(endpoint, pubkey, mismatchMsg) {
   pendingTofu = { endpoint, pubkey };
+  $('tofuEndpoint').textContent = endpoint;
   $('tofuFullKey').textContent = pubkey;
   $('tofuFingerprint').textContent = `${pubkey.slice(0, 8)}…${pubkey.slice(-4)}`;
   const mismatchEl = $('tofuMismatch');
@@ -314,6 +332,9 @@ $('tofuTrustBtn').addEventListener('click', async () => {
     await loadTrustedKeys();
     $('testResult').textContent = '✓ Server trusted — key pinned';
     $('testResult').className = 'ok';
+  } else {
+    $('testResult').textContent = `✗ ${resp?.error || 'The key was not saved.'}`;
+    $('testResult').className = 'err';
   }
 });
 
@@ -343,24 +364,14 @@ $('testBtn').addEventListener('click', async () => {
     return;
   }
 
-  try {
-    if (!(await requestOrigins([endpointPermissionOrigin(endpoint)]))) {
-      result.textContent = '✗ Permission denied for this server.';
-      result.className = 'err';
-      return;
-    }
-  } catch (err) {
-    result.textContent = `✗ ${err.message}`;
-    result.className = 'err';
-    return;
-  }
-
+  const run = ++testRun;
   testBtn.disabled = true;
   testBtn.textContent = 'Testing…';
   result.textContent = 'Testing…';
   result.className = 'loading';
   try {
     const resp = await sendMessage({ action: 'testEndpoint', endpoint, pinnedKey });
+    if (run !== testRun) return; // another server is in the field by now
     result.textContent = '';
     if (resp?.success) {
       const lead = document.createElement('span');
@@ -428,10 +439,9 @@ function renderBuiltinPills() {
     pill.title = `${site.where} — ${on ? 'on' : 'off'}`;
     pill.setAttribute('aria-pressed', String(on));
     pill.addEventListener('click', async () => {
-      const next = on ? [...disabledBuiltins, site.id] : disabledBuiltins.filter(id => id !== site.id);
+      const change = off => (on ? [...off.filter(id => id !== site.id), site.id] : off.filter(id => id !== site.id));
       try {
-        await storageSet({ disabledBuiltins: next });
-        disabledBuiltins = next;
+        disabledBuiltins = await updateStored('disabledBuiltins', change);
         renderBuiltinPills();
         wrap.querySelector(`[data-site="${site.id}"]`)?.focus();
         showSaveStatus(`✓ ${site.label} ${on ? 'off' : 'on'}`);
@@ -445,13 +455,22 @@ function renderBuiltinPills() {
 
 const TRASH_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6"/></svg>';
 
-function renderCustomPills() {
+// Access withdrawn in Chrome's own settings leaves a rule that guards nothing: shown as off, and
+// switching it on asks for the access again.
+function hasAccess(rule) {
+  return new Promise(resolve => chrome.permissions.contains({ origins: customRuleInjectionMatches(rule.pattern) }, resolve));
+}
+
+async function renderCustomPills() {
+  const rules = customRules;
+  const active = await Promise.all(rules.map(async r => r.enabled !== false && await hasAccess(r)));
+  if (rules !== customRules) return; // the list changed meanwhile and is drawn anew
   const wrap = $('customPills');
   $('customEmpty').hidden = customRules.length > 0;
   wrap.hidden = customRules.length === 0;
-  wrap.replaceChildren(...customRules.map(rule => {
+  wrap.replaceChildren(...customRules.map((rule, i) => {
     const host = ruleHost(rule);
-    const on = rule.enabled !== false;
+    const on = active[i];
     const group = document.createElement('span');
     group.className = 'pill-group';
     group.dataset.rule = rule.id;
@@ -460,9 +479,9 @@ function renderCustomPills() {
     pill.type = 'button';
     pill.className = 'pill pill-main';
     pill.textContent = host;
-    pill.title = `${rule.pattern}${rule.inputSelector ? ` · ${rule.inputSelector}` : ''} — ${on ? 'on' : 'off'}`;
+    pill.title = `${rule.pattern}${rule.inputSelector ? ` · ${rule.inputSelector}` : ''} — ${on ? 'on' : rule.enabled === false ? 'off' : 'off, Chrome gives no access to this site'}`;
     pill.setAttribute('aria-pressed', String(on));
-    pill.addEventListener('click', () => toggleCustomRule(rule.id));
+    pill.addEventListener('click', () => toggleCustomRule(rule.id, !on));
 
     const sep = document.createElement('span');
     sep.className = 'pill-sep';
@@ -482,20 +501,17 @@ function renderCustomPills() {
   }));
 }
 
-async function toggleCustomRule(id) {
+async function toggleCustomRule(id, enable) {
   const rule = customRules.find(r => r.id === id);
   if (!rule) return;
-  const enable = rule.enabled === false;
   try {
     // Switching a site back on may need its access again (it is dropped when a site is removed).
     if (enable && !(await requestOrigins(customRuleInjectionMatches(rule.pattern)))) {
       showSaveStatus('Permission denied', true);
       return;
     }
-    const next = customRules.map(r => (r.id === id ? { ...r, enabled: enable } : r));
-    await storageSet({ customRules: next });
-    customRules = next;
-    renderCustomPills();
+    customRules = await updateStored('customRules', rules => rules.map(r => (r.id === id ? { ...r, enabled: enable } : r)));
+    await renderCustomPills();
     $('customPills').querySelector(`[data-rule="${id}"] .pill-main`)?.focus();
     if (await refreshCustomScripts()) showSaveStatus(`✓ ${ruleHost(rule)} ${enable ? 'on' : 'off'}`);
   } catch (err) {
@@ -517,14 +533,11 @@ function confirmRemoveRule(id) {
 async function removeRule(id) {
   const rule = customRules.find(r => r.id === id);
   if (!rule) return;
-  const next = customRules.filter(r => r.id !== id);
   try {
-    await storageSet({ customRules: next });
-    customRules = next;
-    renderCustomPills();
-    // Give the site's access back unless another rule or the server still needs it.
-    const endpoint = normalizeApiEndpointSafe($('apiEndpoint').value);
-    const kept = new Set([...next.flatMap(r => customRuleInjectionMatches(r.pattern)), ...(endpoint ? [endpointPermissionOrigin(endpoint)] : [])]);
+    customRules = await updateStored('customRules', rules => rules.filter(r => r.id !== id));
+    await renderCustomPills();
+    // Give the site's access back unless another rule still needs it.
+    const kept = new Set(customRules.flatMap(r => customRuleInjectionMatches(r.pattern)));
     const drop = customRuleInjectionMatches(rule.pattern).filter(o => !kept.has(o));
     if (drop.length) chrome.permissions?.remove?.({ origins: drop }, () => void chrome.runtime.lastError);
     if (await refreshCustomScripts()) showSaveStatus(`✓ ${ruleHost(rule)} removed`);
@@ -545,6 +558,8 @@ chrome.storage.onChanged.addListener((changes, area) => {
     renderBuiltinPills();
   }
 });
+
+for (const event of [chrome.permissions.onAdded, chrome.permissions.onRemoved]) event.addListener(() => renderCustomPills());
 
 // ─── Add a site asked for by the context menu (when Chrome could not ask there) ─
 
@@ -582,7 +597,7 @@ function applyForm(settings) {
   $('autoReplaceCb').checked = settings.autoReplace === true;
   $('statEnabledCb').checked = settings.statEnabled !== false;
   $('statSensitivitySel').value = settings.statSensitivity ?? 'medium';
-  setCheckedPatterns(normalizeEnabledPatterns(settings.enabledPatterns));
+  setCheckedPatterns(normalizeEnabledPatterns(settings.enabledPatterns, settings.patternsVersion));
 }
 
 chrome.storage.sync.get(DEFAULTS, settings => {
@@ -615,14 +630,11 @@ $('saveBtn').addEventListener('click', async () => {
     }
   }
   try {
-    if (!(await requestOrigins(endpoint ? [endpointPermissionOrigin(endpoint)] : []))) {
-      showSaveStatus('Permission denied', true);
-      return;
-    }
     await storageSet({
       apiEndpoint: endpoint,
       ttl: getTtl(),
       enabledPatterns: getCheckedPatterns(),
+      patternsVersion: PATTERNS_VERSION,
       pinPubkey: $('pinPubkeyCb').checked,
       autoReplace: $('autoReplaceCb').checked,
       statEnabled: $('statEnabledCb').checked,
@@ -639,6 +651,7 @@ $('saveBtn').addEventListener('click', async () => {
 
 $('resetBtn').addEventListener('click', () => {
   applyForm(DEFAULTS);
+  testRun++;
   hideTofuPanel();
   renderKeyBadge();
   showSaveStatus('Defaults restored — press Save settings to keep them');

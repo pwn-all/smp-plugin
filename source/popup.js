@@ -5,24 +5,30 @@ const TTL_LABELS = {
   86400: '24h',
 };
 
+const ask = message => new Promise(resolve => chrome.runtime.sendMessage(message, resolve));
+// The guard in the tab; undefined when none runs there or it has nothing to say.
+const askTab = async action => {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  return tab?.id ? chrome.tabs.sendMessage(tab.id, { action }).catch(() => undefined) : undefined;
+};
+
 (async () => {
   const manifest = chrome.runtime.getManifest();
   document.getElementById('versionText').textContent = `v${manifest.version}`;
 
-  const settings = await new Promise(r =>
-    chrome.runtime.sendMessage({ action: 'getSettings' }, r)
-  ) || {}; // service worker not ready: render "not configured" instead of throwing
+  const settings = await ask({ action: 'getSettings' }) || {}; // service worker not ready: render "not configured" instead of throwing
+  const trusted = (await ask({ action: 'getTrustedKeys' }))?.keys?.some(k => k.endpoint === settings.apiEndpoint);
+  const guard = await askTab('guardStatus');
 
   const dot        = document.getElementById('dot');
   const statusText = document.getElementById('statusText');
 
-  if (!settings.apiEndpoint) {
-    dot.classList.add('warn');
-    statusText.textContent = 'No server yet — open Settings';
-  } else {
-    dot.classList.remove('warn', 'err');
-    statusText.textContent = 'Protection is on';
-  }
+  const problem = !settings.apiEndpoint ? 'No server yet — open Settings'
+    : !trusted ? 'Server key not trusted — open Settings'
+      : !guard?.active ? 'This page is not protected'
+        : null;
+  dot.classList.toggle('warn', !!problem);
+  statusText.textContent = problem || 'Protection is on for this page';
 
   let endpointHost = 'Not set';
   if (settings.apiEndpoint) {
@@ -45,12 +51,10 @@ const TTL_LABELS = {
     chrome.runtime.openOptionsPage();
   });
 
-  document.getElementById('scanBtn').addEventListener('click', () => {
-    chrome.tabs.query({ active: true, currentWindow: true }, ([tab]) => {
-      if (tab?.id) {
-        chrome.tabs.sendMessage(tab.id, { action: 'manualScan' });
-        window.close();
-      }
-    });
+  document.getElementById('scanBtn').addEventListener('click', async () => {
+    const result = await askTab('manualScan');
+    if (result?.found) { window.close(); return; } // the dialog is open on the page
+    dot.classList.toggle('warn', !result);
+    statusText.textContent = result ? 'No secrets found in the message field' : 'No message field found on this page';
   });
 })();

@@ -255,10 +255,10 @@
         </div>
         <button type="button" class="btn btn-secondary" id="testBtn">Test connection</button>
       </div>
-      <p class="hint" id="endpointHint">Your self-hosted <strong>secure-notes</strong> server. HTTPS, or HTTP on localhost. Paste <code>URL#key</code> to check the server against a key you already know.</p>
+      <p class="hint" id="endpointHint">The server that keeps the encrypted notes: the project's own one, or your own <strong>secure-notes</strong> server. HTTPS, or HTTP on localhost. Paste <code>URL#key</code> to check the server against a key you already know.</p>
       <div id="testResult" role="status" aria-live="polite"></div>
       <div id="tofuPanel" role="group" aria-labelledby="tofuTitle">
-        <div class="tofu-title" id="tofuTitle">Verify server identity</div>
+        <div class="tofu-title" id="tofuTitle">Verify the identity of <span id="tofuEndpoint"></span></div>
         <div class="tofu-pubkey mono" id="tofuFullKey"></div>
         <div class="hint">Fingerprint <span class="mono" id="tofuFingerprint"></span>. Compare it with your server admin before trusting it.</div>
         <div class="tofu-mismatch" id="tofuMismatch" style="display:none"></div>

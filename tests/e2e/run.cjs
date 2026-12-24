@@ -149,9 +149,10 @@ test.before(async () => {
   extensionDir = mkdtempSync(join(tmpdir(), 'smp-ext-'));
   cpSync(join(ROOT, 'source'), extensionDir, { recursive: true });
   // Custom sites need a granted host permission; a test cannot click Chrome's permission prompt,
-  // so the copy declares the test hosts up front. Everything else is the shipped extension.
+  // so the copy declares the test hosts up front. Everything else is the shipped extension: no
+  // permission for the SecNote server, whose answers any origin may read.
   const manifest = JSON.parse(readFileSync(join(extensionDir, 'manifest.json'), 'utf8'));
-  manifest.host_permissions = [...CUSTOM_HOSTS.map(h => `https://${h}/*`), `https://${ADDED_HOST}/*`, `https://${PLAIN_HOST}/*`, 'https://127.0.0.1/*'];
+  manifest.host_permissions = [...CUSTOM_HOSTS.map(h => `https://${h}/*`), `https://${ADDED_HOST}/*`, `https://${PLAIN_HOST}/*`];
   writeFileSync(join(extensionDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
 
   context = await chromium.launchPersistentContext('', {
@@ -1277,6 +1278,8 @@ e2e('security: CWE-352 "Replace secrets without asking" works for the user\'s ow
     // What the menu click hands the service worker. A worker has no user gesture for
     // chrome.permissions.request here; the host's access is already granted, so it goes on.
     await sw.evaluate(async ({ host, menuId }) => {
+      const show = showPageToast; // its shadow root is closed
+      globalThis.showPageToast = (tabId, text) => { globalThis.toastText = text; return show(tabId, text); };
       const [tab] = await chrome.tabs.query({ url: `https://${host}/*` });
       await addSiteFromContextMenu({ menuItemId: menuId, frameId: 0, editable: true, pageUrl: `https://${host}:8443/room/1` }, tab);
     }, { host, menuId: 'smp-add-site' });
@@ -1286,6 +1289,7 @@ e2e('security: CWE-352 "Replace secrets without asking" works for the user\'s ow
     assert.deepEqual((await sw.evaluate(() => chrome.scripting.getRegisteredContentScripts())).map(s => s.id).sort(),
       ['secnote-custom-bridge', 'secnote-custom-interceptor']);
     assert.match(await page.evaluate(() => document.getElementById('smp-toast-host') ? 'toast' : ''), /toast/);
+    assert.equal(await sw.evaluate(() => globalThis.toastText), `SMP now protects messages on ${host}.`);
 
     // Guarded without a reload.
     await page.click('#msg');
@@ -1316,6 +1320,115 @@ e2e('security: CWE-352 "Replace secrets without asking" works for the user\'s ow
   } finally {
     await page.close();
     await opt.close();
+  }
+});
+
+e2e('options page: the key to trust is of the server in the field; what is switched off stays off', async () => {
+  const other = 'https://localhost:9';
+  const { trustedApiKeys } = await sw.evaluate(() => chrome.storage.sync.get('trustedApiKeys'));
+  const page = await context.newPage();
+  const testDone = () => page.waitForFunction(() => /ok|err/.test(document.getElementById('testResult').className), null, { timeout: 15000 });
+  try {
+    await sw.evaluate(() => chrome.storage.sync.set({ trustedApiKeys: {} }));
+    await page.goto(new URL('options.html', sw.url()).href);
+    await page.waitForFunction(url => document.getElementById('apiEndpoint').value === url, server.endpoint);
+    await page.click('#testBtn');
+    await testDone();
+    assert.equal(await page.textContent('#tofuEndpoint'), server.endpoint);
+    await page.fill('#apiEndpoint', other);
+    assert.equal(await page.isVisible('#tofuPanel'), false, 'the key of the first server is offered for the second');
+    assert.equal(await page.textContent('#testResult'), '');
+
+    // Changed while the test runs.
+    await page.fill('#apiEndpoint', server.endpoint);
+    await withServer({ delay: 700 }, async () => {
+      await page.click('#testBtn');
+      await page.fill('#apiEndpoint', other);
+      await page.waitForFunction(() => !document.getElementById('testBtn').disabled, null, { timeout: 15000 });
+    });
+    assert.equal(await page.isVisible('#tofuPanel'), false);
+    assert.equal(await page.textContent('#testResult'), '');
+
+    await page.fill('#apiEndpoint', server.endpoint);
+    await page.locator('[data-id=high_entropy_token]').evaluate(box => box.click());
+    await page.click('#saveBtn');
+    await page.waitForFunction(() => document.getElementById('saveMsg').classList.contains('visible'));
+    await page.reload();
+    await page.waitForFunction(url => document.getElementById('apiEndpoint').value === url, server.endpoint);
+    assert.equal(await page.isChecked('[data-id=high_entropy_token]'), false, 'the pattern came back');
+    assert.equal(await page.isChecked('[data-id=language_agnostic_credential]'), true);
+  } finally {
+    await sw.evaluate(async keys => {
+      await chrome.storage.sync.remove(['enabledPatterns', 'patternsVersion']);
+      await chrome.storage.sync.set({ trustedApiKeys: keys });
+    }, trustedApiKeys);
+    await page.close();
+  }
+});
+
+e2e('options page: a custom site switched on again guards the tab that was open; the popup says what is on', async () => {
+  const svc = service('Custom: Mattermost');
+  const { id } = CUSTOM_RULES.find(r => r.label === svc.name);
+  const pill = `#customPills [data-rule="${id}"] .pill-main`;
+  const opt = await context.newPage();
+  const popup = await context.newPage();
+  let page;
+  // The popup asks for the active tab, which would be itself here.
+  const popupStatus = async (tabUrl, scan) => {
+    await popup.goto(new URL('popup.html', sw.url()).href);
+    await popup.waitForFunction(() => document.getElementById('statusText').textContent !== 'Loading…');
+    await popup.evaluate(async ({ url, scan }) => {
+      const [tab] = await chrome.tabs.query({ url });
+      chrome.tabs.query = async () => [tab];
+      window.close = () => { document.getElementById('statusText').textContent = 'closed'; };
+      if (scan) document.getElementById('scanBtn').click();
+      else document.head.append(Object.assign(document.createElement('script'), { src: 'popup.js?again' }));
+    }, { url: tabUrl, scan });
+    await popup.waitForTimeout(700);
+    return popup.textContent('#statusText');
+  };
+  try {
+    await opt.goto(new URL('options.html', sw.url()).href);
+    await opt.click(pill);
+    await opt.waitForFunction(sel => document.querySelector(sel).getAttribute('aria-pressed') === 'false', pill);
+    await opt.waitForTimeout(500);
+    ({ page } = await openService(svc));
+    const url = `${new URL(svc.url).origin}/*`;
+    assert.equal(await popupStatus(url), 'This page is not protected');
+
+    await opt.click(pill);
+    await opt.waitForFunction(sel => document.querySelector(sel).getAttribute('aria-pressed') === 'true', pill);
+    await page.waitForTimeout(1000);
+    assert.equal(await popupStatus(url), 'Protection is on for this page');
+    await page.bringToFront();
+    await page.locator(svc.editor).focus();
+    assert.equal(await popupStatus(url, true), 'No secrets found in the message field');
+    await typeMessage(page, svc, LINES.slice(0, 2));
+    assert.equal(await popupStatus(url, true), 'closed', 'the dialog is open on the page');
+    await page.locator('#cancelBtn').click();
+    await triggerSend(page, svc);
+    await page.locator('#secureBtn').waitFor({ timeout: 5000 });
+  } finally {
+    await sw.evaluate(rules => chrome.storage.sync.set({ customRules: rules }), CUSTOM_RULES);
+    await page?.close();
+    await popup.close();
+    await opt.close();
+  }
+});
+
+e2e('security: CWE-732 a content script cannot reach the settings and the trusted keys', async () => {
+  const svc = service('Custom: Mattermost');
+  const { page } = await openService(svc);
+  try {
+    const answer = await sw.evaluate(async url => {
+      const [tab] = await chrome.tabs.query({ url: `${url}/*` });
+      const [{ result }] = await chrome.scripting.executeScript({ target: { tabId: tab.id },
+        func: () => chrome.storage.sync.get('trustedApiKeys').then(v => `read ${JSON.stringify(v)}`, err => `refused: ${err.message}`) });
+      return result;
+    }, new URL(svc.url).origin);
+    assert.match(answer, /^refused: /);
+  } finally {
+    await page.close();
   }
 });
 

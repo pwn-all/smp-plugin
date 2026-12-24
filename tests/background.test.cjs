@@ -26,15 +26,23 @@ function loadBackground({ fetchImpl = fetch, stored = {} } = {}) {
           get(defaults, cb) {
             const out = {};
             for (const [k, v] of Object.entries(defaults)) out[k] = k in store ? structuredClone(store[k]) : v;
-            cb(out);
+            setTimeout(cb, 0, out);
           },
-          set(values, cb) { Object.assign(store, structuredClone(values)); cb?.(); },
+          set(values, cb) {
+            if (ctx.failWrites) ctx.chrome.runtime.lastError = { message: ctx.failWrites };
+            else Object.assign(store, structuredClone(values));
+            cb?.();
+            delete ctx.chrome.runtime.lastError;
+          },
         },
         onChanged: { addListener() {} },
       },
     },
   };
   ctx.self = ctx;
+  // Web Locks: one holder at a time.
+  let held = Promise.resolve();
+  ctx.navigator = { locks: { request: (name, fn) => { const run = held.then(fn); held = run.catch(() => {}); return run; } } };
   ctx.importScripts = file => vm.runInContext(readFileSync(join(ROOT, 'source', file), 'utf8'), ctx);
   vm.createContext(ctx);
   vm.runInContext(readFileSync(join(ROOT, 'source/background.js'), 'utf8'), ctx);
@@ -128,8 +136,59 @@ test('endpoint, custom-site and settings normalisation', () => {
 
   assert.equal(bg.selectEffectiveTtl(86400, { ttls: [43200] }), 43200);
   assert.equal(bg.selectEffectiveTtl(43200, { ttls: [43200, 86400] }), 43200);
+  assert.equal(bg.selectEffectiveTtl(43200, { ttls: [3600, 86400] }), 3600, 'a shorter life is allowed');
+  assert.throws(() => bg.selectEffectiveTtl(43200, { ttls: [86400, 172800] }), /at least 24 h, longer than the 12 h chosen/);
   assert.equal(bg.buildShareUrl('https://n.example', 'A'.repeat(22), 'K'.repeat(43), 'P'.repeat(43), false),
     `https://n.example/?p=${'A'.repeat(22)}#${'K'.repeat(43)}`);
+});
+
+test('the two newest patterns can be switched off one by one; settings from before them get them once', () => {
+  const bg = loadBackground();
+  const all = [...bg.sanitizeSettings({}).enabledPatterns];
+  const without = (...ids) => all.filter(id => !ids.includes(id));
+  // options.js reads the same stored settings with a copy of the rule.
+  const optionsJs = readFileSync(join(ROOT, 'source/options.js'), 'utf8');
+  const options = vm.runInNewContext(`${optionsJs.slice(0, optionsJs.indexOf('function isLoopbackHostname'))}; ({ normalizeEnabledPatterns, PATTERNS_VERSION })`);
+  for (const ids of [['language_agnostic_credential'], ['high_entropy_token'], ['language_agnostic_credential', 'high_entropy_token']]) {
+    const saved = { enabledPatterns: without(...ids), patternsVersion: options.PATTERNS_VERSION };
+    assert.deepEqual([...bg.sanitizeSettings(saved).enabledPatterns], without(...ids), `${ids} came back`);
+    assert.deepEqual([...options.normalizeEnabledPatterns(saved.enabledPatterns, saved.patternsVersion)], without(...ids));
+  }
+  const legacy = without('language_agnostic_credential', 'high_entropy_token');
+  assert.equal(bg.sanitizeSettings({ enabledPatterns: legacy }).enabledPatterns.length, all.length);
+  assert.equal(options.normalizeEnabledPatterns(legacy, 0).length, all.length);
+});
+
+test('a setting that was not saved is no success, and a 51st custom site is refused', async () => {
+  const bg = loadBackground({ stored: { trustedApiKeys: { 'https://notes.example.com': 'A'.repeat(43) },
+    customRules: Array.from({ length: 50 }, (_, i) => ({ id: `r${i}`, pattern: `*://chat${i}.example.com/**`, enabled: false })) } });
+  const full = await bg.send({ action: 'addCustomSite', host: 'one.more.example' });
+  assert.deepEqual([full.success, /up to 50 custom sites/.test(full.error)], [false, true], JSON.stringify(full));
+  assert.equal(bg.store.customRules.length, 50);
+  assert.equal((await bg.send({ action: 'addCustomSite', host: 'chat7.example.com' })).success, true, 'one of the 50 can be switched on again');
+  assert.equal(bg.store.customRules[7].enabled, true);
+
+  bg.failWrites = 'QUOTA_BYTES_PER_ITEM quota exceeded';
+  for (const msg of [{ action: 'removeTrustedKey', endpoint: 'https://notes.example.com' }, { action: 'addCustomSite', host: 'chat8.example.com' },
+    { action: 'trustPubkey', endpoint: 'https://other.example.com', pubkey: 'B'.repeat(43) }]) {
+    const resp = await bg.send(msg);
+    assert.deepEqual([resp.success, /not saved: QUOTA/.test(resp.error)], [false, true], `${msg.action}: ${JSON.stringify(resp)}`);
+  }
+});
+
+test('changes to the trusted keys and the sites made at the same time all stay', async () => {
+  const [A, B] = ['A'.repeat(43), 'B'.repeat(43)];
+  const bg = loadBackground({ stored: { trustedApiKeys: { 'https://old.example.com': A } } });
+  const done = await Promise.all([
+    bg.send({ action: 'trustPubkey', endpoint: 'https://a.example.com', pubkey: A }),
+    bg.send({ action: 'removeTrustedKey', endpoint: 'https://old.example.com' }),
+    bg.send({ action: 'trustPubkey', endpoint: 'https://b.example.com', pubkey: B }),
+    bg.send({ action: 'addCustomSite', host: 'one.example.com' }),
+    bg.send({ action: 'addCustomSite', host: 'two.example.com' }),
+  ]);
+  for (const r of done) assert.equal(r.success, true, r.error);
+  assert.deepEqual(JSON.parse(JSON.stringify(bg.store.trustedApiKeys)), { 'https://a.example.com': A, 'https://b.example.com': B });
+  assert.deepEqual(bg.store.customRules.map(r => r.pattern), ['*://one.example.com/**', '*://two.example.com/**']);
 });
 
 test('proof-of-work: a time limit of its own, stops when cancelled, and a tab that gave up is not tried again', async () => {
@@ -150,6 +209,15 @@ test('proof-of-work: a time limit of its own, stops when cancelled, and a tab th
   bg.chrome.tabs = { sendMessage: async () => ({ error: 'cancelled' }) };
   await assert.rejects(bg.solvePoW(init, 86400, 'AAAA', { tabId: 1, frameId: 0, opId: 4 }), /cancelled/);
   assert.equal(evaluations, 0, 'the worker started the search over');
+});
+
+test('right-click on a plain HTTP page: refused, no HTTPS rule that would never run there', async () => {
+  const bg = loadBackground();
+  const toasts = [];
+  bg.chrome.scripting = { executeScript: async ({ args }) => { toasts.push(args[0]); } };
+  await bg.addSiteFromContextMenu({ menuItemId: 'smp-add-site', editable: true, pageUrl: 'http://chat.example.com/room' }, { id: 7 });
+  assert.deepEqual(toasts, ['SMP works on HTTPS sites only.']);
+  assert.equal(bg.store.customRules, undefined);
 });
 
 test('concurrent custom-site refreshes do not register duplicate script IDs', async () => {

@@ -69,6 +69,7 @@ const BUILTIN_SITES = [
 const BUILTIN_SITE_IDS = BUILTIN_SITES.map(site => site.id);
 const ADD_SITE_MENU_ID = 'smp-add-site';
 const ENCRYPT_MENU_ID = 'smp-encrypt-selection';
+const MAX_CUSTOM_RULES = 50;
 
 const ALL_PATTERN_IDS = [
   'private_key',
@@ -113,6 +114,9 @@ const ALL_PATTERN_IDS = [
   'high_entropy_token',
 ];
 
+// Settings saved before these two patterns existed lack them; they are added until the user saves the
+// pattern list again. options.js holds the same rule.
+const PATTERNS_VERSION = 2;
 const AUTO_ENABLE_NEW_PATTERN_IDS = ['language_agnostic_credential', 'high_entropy_token'];
 const LEGACY_DEFAULT_PATTERN_IDS = ALL_PATTERN_IDS.filter(id => !AUTO_ENABLE_NEW_PATTERN_IDS.includes(id));
 
@@ -120,6 +124,7 @@ const DEFAULTS = {
   apiEndpoint: DEFAULT_API_ENDPOINT,
   ttl: DEFAULT_TTL,
   enabledPatterns: ALL_PATTERN_IDS,
+  patternsVersion: 0,
   customRules: [],
   pinPubkey: true,
   autoReplace: false,
@@ -382,7 +387,10 @@ function selectEffectiveTtl(requested, limits) {
   if (serverTtls.length > 0) {
     if (serverTtls.includes(requestedTtl)) return requestedTtl;
     const notLonger = serverTtls.filter(v => v <= requestedTtl);
-    return notLonger.length ? notLonger[notLonger.length - 1] : serverTtls[0];
+    if (!notLonger.length) {
+      throw new Error(`this server keeps links for at least ${Math.ceil(serverTtls[0] / 3600)} h, longer than the ${requestedTtl / 3600} h chosen`);
+    }
+    return notLonger[notLonger.length - 1];
   }
 
   const maxTtl = limits?.max_ttl_secs;
@@ -478,7 +486,17 @@ function storageGet(keys) {
 }
 
 function storageSet(values) {
-  return new Promise(resolve => chrome.storage.sync.set(values, resolve));
+  return new Promise((resolve, reject) => chrome.storage.sync.set(values, () => {
+    const err = chrome.runtime.lastError; // over quota, or too many writes
+    if (err) reject(new Error(`the setting was not saved: ${err.message}`)); else resolve();
+  }));
+}
+
+// One change at a time, also with the settings page, which takes the same lock: two that start from
+// the same old value would undo each other (and bring a forgotten key back).
+function updateStored(defaults, change) {
+  const [key] = Object.keys(defaults);
+  return navigator.locks.request('smp-settings', async () => storageSet({ [key]: change((await storageGet(defaults))[key]) }));
 }
 
 function sanitizeSettings(raw) {
@@ -494,14 +512,14 @@ function sanitizeSettings(raw) {
     ? raw.enabledPatterns.filter(id => allowedIds.has(id))
     : [...DEFAULTS.enabledPatterns];
   const hadAllLegacyDefaults = LEGACY_DEFAULT_PATTERN_IDS.every(id => enabledPatterns.includes(id));
-  if (hadAllLegacyDefaults) {
+  if (hadAllLegacyDefaults && !(raw.patternsVersion >= PATTERNS_VERSION)) {
     for (const id of AUTO_ENABLE_NEW_PATTERN_IDS) {
       if (!enabledPatterns.includes(id)) enabledPatterns.push(id);
     }
   }
 
   const customRules = Array.isArray(raw.customRules)
-    ? raw.customRules.slice(0, 50).map(rule => ({
+    ? raw.customRules.slice(0, MAX_CUSTOM_RULES).map(rule => ({
         id: typeof rule?.id === 'string' ? rule.id.slice(0, 80) : '',
         pattern: typeof rule?.pattern === 'string' ? rule.pattern.slice(0, 512) : '',
         label: typeof rule?.label === 'string' ? rule.label.slice(0, 120) : '',
@@ -673,21 +691,12 @@ async function saveTrustedPubkey(apiEndpoint, pubkeyB64) {
   const endpoint = normalizeApiEndpoint(apiEndpoint);
   const pubkey = normalizePubkeyB64(pubkeyB64);
   if (!pubkey) throw new Error('invalid server public key');
-  const data = await storageGet(TRUSTED_KEYS_DEFAULT);
-  const map = data[TRUSTED_API_KEYS_KEY] && typeof data[TRUSTED_API_KEYS_KEY] === 'object'
-    ? data[TRUSTED_API_KEYS_KEY]
-    : {};
-  await storageSet({ [TRUSTED_API_KEYS_KEY]: { ...map, [endpoint]: pubkey } });
+  await updateStored(TRUSTED_KEYS_DEFAULT, map => ({ ...map, [endpoint]: pubkey }));
 }
 
 async function removeTrustedPubkey(apiEndpoint) {
   const endpoint = normalizeApiEndpoint(apiEndpoint);
-  const data = await storageGet(TRUSTED_KEYS_DEFAULT);
-  const map = data[TRUSTED_API_KEYS_KEY] && typeof data[TRUSTED_API_KEYS_KEY] === 'object'
-    ? { ...data[TRUSTED_API_KEYS_KEY] }
-    : {};
-  delete map[endpoint];
-  await storageSet({ [TRUSTED_API_KEYS_KEY]: map });
+  await updateStored(TRUSTED_KEYS_DEFAULT, map => Object.fromEntries(Object.entries(map || {}).filter(([key]) => key !== endpoint)));
 }
 
 async function getAllTrustedKeys() {
@@ -930,8 +939,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       try {
         const url = new URL(`https://${msg.host}/`);
         if (builtinSiteFor(url) || !customRuleInjectionMatches(customRuleForHost(url.hostname).pattern).length) throw new Error('not a custom site');
-        await addCustomSite(url.hostname, Number.isInteger(msg.tabId) ? msg.tabId : null);
-        if (Number.isInteger(msg.tabId)) showPageToast(msg.tabId, `SMP now protects messages on ${url.hostname}.`);
+        await addCustomSite(url.hostname, msg.tabId);
         sendResponse({ success: true });
       } catch (err) {
         sendResponse({ success: false, error: err.message });
@@ -977,17 +985,39 @@ function customRuleForHost(host) {
   return { pattern: `*://${host}/**`, label: host, enabled: true, inputType: 'div', inputSelector: '' };
 }
 
-// Adds (or re-enables) the custom rule for a host and starts guarding the open tab without a reload.
+// Adds (or re-enables) the custom rule for a host, starts guarding the open tab without a reload and
+// says there whether that worked.
 async function addCustomSite(host, tabId) {
-  const { customRules = [] } = await storageGet({ customRules: [] });
   const rule = customRuleForHost(host);
-  const existing = customRules.find(r => r?.pattern === rule.pattern);
-  const next = existing
-    ? customRules.map(r => (r === existing ? { ...r, enabled: true } : r))
-    : [...customRules, { id: `rule_${toB64u(crypto.getRandomValues(new Uint8Array(6)))}`, ...rule }];
-  await storageSet({ customRules: next });
+  await updateStored({ customRules: [] }, (rules = []) => {
+    if (rules.some(r => r?.pattern === rule.pattern)) return rules.map(r => (r?.pattern === rule.pattern ? { ...r, enabled: true } : r));
+    if (rules.length >= MAX_CUSTOM_RULES) throw new Error(`SMP protects up to ${MAX_CUSTOM_RULES} custom sites. Remove one in Settings first.`);
+    return [...rules, { id: `rule_${toB64u(crypto.getRandomValues(new Uint8Array(6)))}`, ...rule }];
+  });
   await refreshCustomContentScripts();
-  if (Number.isInteger(tabId)) await injectGuardNow(tabId);
+  if (!Number.isInteger(tabId)) return;
+  await injectGuardNow(tabId);
+  await showPageToast(tabId, await isGuarded(tabId)
+    ? `SMP now protects messages on ${host}.`
+    : `Reload this page: SMP protects messages on ${host} from then on.`);
+}
+
+// The guard of a frame answers once it has read the settings and found a rule for its site.
+async function isGuarded(tabId) {
+  for (let i = 0; i < 20; i++) {
+    const answer = await chrome.tabs.sendMessage(tabId, { action: 'guardStatus' }).catch(() => null);
+    if (answer?.active) return true;
+    await new Promise(r => setTimeout(r, 100));
+  }
+  return false;
+}
+
+// Pages of a custom site that were open while it was switched off have no guard yet.
+async function guardOpenTabs() {
+  const { customRules } = sanitizeSettings(await storageGet(DEFAULTS));
+  const url = await filterPermittedMatches(collectCustomContentScriptMatches(customRules));
+  if (!url.length) return;
+  for (const tab of await chrome.tabs.query({ url })) await injectGuardNow(tab.id);
 }
 
 // Frames that already run the guard (the rule was only switched off) are skipped; a frame of another
@@ -1037,13 +1067,13 @@ function permissionsContainsAll(origins) {
 function addSiteFromContextMenu(info, tab) {
   const url = menuClickSiteUrl(info);
   const tabId = tab?.id;
-  if (!url) return showPageToast(tabId, 'SMP works on HTTPS sites only.');
+  if (!url || (url.protocol === 'http:' && !isLoopbackHostname(url.hostname))) return showPageToast(tabId, 'SMP works on HTTPS sites only.');
   const builtin = builtinSiteFor(url);
   if (builtin) {
     return (async () => {
       const { disabledBuiltins = [] } = await storageGet({ disabledBuiltins: [] });
       if (disabledBuiltins.includes(builtin.id)) {
-        await storageSet({ disabledBuiltins: disabledBuiltins.filter(id => id !== builtin.id) });
+        await updateStored({ disabledBuiltins: [] }, off => off.filter(id => id !== builtin.id));
         return showPageToast(tabId, `SMP is on again for ${url.hostname}.`);
       }
       return showPageToast(tabId, `SMP already protects ${url.hostname}.`);
@@ -1052,7 +1082,7 @@ function addSiteFromContextMenu(info, tab) {
   const host = url.hostname;
   const origins = customRuleInjectionMatches(customRuleForHost(host).pattern);
   if (!origins.length) return showPageToast(tabId, 'SMP works on HTTPS sites only.');
-  const added = () => addCustomSite(host, tabId).then(() => showPageToast(tabId, `SMP now protects messages on ${host}.`));
+  const added = () => addCustomSite(host, tabId);
   const askInSettings = () => chrome.tabs.create({ url: chrome.runtime.getURL(`options.html#add-site=${encodeURIComponent(host)}&tab=${tabId ?? ''}`) });
   let request;
   try {
@@ -1096,7 +1126,7 @@ async function encryptSelectionFromContextMenu(info, tab) {
 }
 
 chrome.contextMenus?.onClicked.addListener((info, tab) => {
-  if (info.menuItemId === ADD_SITE_MENU_ID) addSiteFromContextMenu(info, tab).catch(() => {});
+  if (info.menuItemId === ADD_SITE_MENU_ID) addSiteFromContextMenu(info, tab).catch(err => showPageToast(tab?.id, `This site was not added. ${err.message}`));
   if (info.menuItemId === ENCRYPT_MENU_ID) encryptSelectionFromContextMenu(info, tab).catch(() => {});
 });
 
@@ -1111,7 +1141,7 @@ chrome.runtime.onStartup.addListener(() => {
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== 'sync') return;
-  if (changes.customRules) refreshCustomContentScripts().catch(() => {});
+  if (changes.customRules) refreshCustomContentScripts().then(guardOpenTabs).catch(() => {});
   // The guards cannot watch the storage themselves (see setAccessLevel below).
   chrome.tabs.query({}, tabs => {
     for (const { id } of tabs) chrome.tabs.sendMessage(id, { action: 'settingsChanged' }).catch(() => {});
