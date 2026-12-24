@@ -636,7 +636,7 @@ function isSendButton(el) {
 
 let settings          = null;  // cached settings
 let lastFocusedEditor = null;  // last editor that had focus — fallback for button clicks
-let allowNextUserSend = null;  // { editor, text, expiresAt } — one real send after manual replay fallback
+let allowNextUserSend = null;  // { editor, fields, text, expiresAt } — one real send after manual replay fallback
 let replaying         = null;  // the held send being replayed: what was decided on goes through
 const pendingLexicalReplacements = new Map();
 const checkedSendEvents = new WeakSet();
@@ -724,7 +724,7 @@ const isMessageField = el => el.tagName !== 'INPUT';
 // Everything the held send would send. Looked up again each time: apps render their fields anew.
 function composerFindings(op) {
   const mail = mailComposer(op.editor);
-  const fields = [...new Set([...op.scopes.flatMap(editorsIn), ...(mail ? recipientsIn(mail) : [])])];
+  const fields = [...new Set([...op.scopes.filter(s => s.isConnected).flatMap(editorsIn), ...(mail ? recipientsIn(mail) : [])])];
   if (!fields.includes(op.editor)) fields.push(op.editor); // in a shadow root
   op.fields = fields.filter(f => !fields.some(other => other !== f && other.contains(f)));
   const seen = new Set();
@@ -746,11 +746,13 @@ function focusEditor(editor) {
   catch { try { editor.focus(); } catch {} }
 }
 
-function markNextUserSend(editor) {
-  if (!editor) return;
+const textOf = fields => fields.map(getEditorText).join('\n');
+
+function markNextUserSend({ editor, fields }) {
   allowNextUserSend = {
     editor,
-    text: getEditorText(editor),
+    fields,
+    text: textOf(fields),
     expiresAt: Date.now() + 15_000,
   };
   if (isGuardedChatEditor(editor)) {
@@ -764,7 +766,7 @@ function markNextUserSend(editor) {
 function isAllowedUserSend(editor, use) {
   const pass = allowNextUserSend;
   if (!pass || pass.editor !== editor) return false;
-  const ok = Date.now() < pass.expiresAt && getEditorText(editor) === pass.text;
+  const ok = Date.now() < pass.expiresAt && textOf(pass.fields) === pass.text;
   if (ok && !use) return true;
   // The page-world interceptor holds its own one-time pass; a changed text withdraws it too.
   if (!ok) delete editor.dataset.secnoteAllowSendOnce;
@@ -845,9 +847,9 @@ function pressEnter(op) {
 }
 
 // The text stays in the composer and the user's own next Enter or click sends it.
-function leaveSendToUser({ editor, secured }, message) {
-  markNextUserSend(editor);
-  showManualSendHint(editor, `${secured ? 'Secured.' : 'Not secured.'} ${message}`);
+function leaveSendToUser(op, message) {
+  markNextUserSend(op);
+  showManualSendHint(op.editor, `${op.secured ? 'Secured.' : 'Not secured.'} ${message}`);
 }
 
 // Presses the Send button of the composer around a field (or around the frame a field is in).
@@ -877,7 +879,7 @@ function finishSend(op) {
   const { editor, keyEvent, form, submitter } = op;
   if (!op.button && !keyEvent && !form) return; // Scan tab: the user sends
   // Sent as typed: also what a link was made for a moment ago.
-  if (op.kept.size) armFallback(buildBundle([], op.fields.map(getEditorText).join('\n'), op.kept));
+  if (op.kept.size) armFallback(buildBundle([], textOf(op.fields), op.kept));
 
   if (needsManualSend(editor)) {
     focusEditor(editor);
@@ -1830,7 +1832,7 @@ async function restoreDraft({ field, text, nodes }) {
 // did not work: the fields are as they were then, and nothing may be sent.
 async function secureFindings(op, secrets, onReplace = () => {}) {
   op.secured = op.edited = false;
-  const draft = op.fields.map(getEditorText).join('\n');
+  const draft = textOf(op.fields);
   const bundle = buildBundle(secrets, draft, op.kept);
   let resp;
   try { resp = await safeSend({ action: 'secureText', text: bundle.noteText, ttl: op.ttl, opId: op.id }); }
@@ -1842,7 +1844,7 @@ async function secureFindings(op, secrets, onReplace = () => {}) {
   // The user can go on typing while the note is made: work with the text as it is now, and touch
   // nothing if a value in it is no longer the one in the note ("…zT" became "…zTX9").
   const found = new Set(composerFindings(op).map(s => s.value));
-  const now = op.fields.map(getEditorText).join('\n');
+  const now = textOf(op.fields);
   op.edited = now !== draft;
   const intact = item => {
     if (!item.chosen) return (!op.edited || found.has(item.value)) && now.search(patternOf([item])) !== -1;
@@ -1850,7 +1852,7 @@ async function secureFindings(op, secrets, onReplace = () => {}) {
     const after = edgesOf(item, now);
     return after.length > 0 && after.every(edge => before.has(edge));
   };
-  if (!bundle.items.every(item => !item.placeholder || intact(item))) {
+  if (!op.editor.isConnected || !bundle.items.every(item => !item.placeholder || intact(item))) {
     throw new Error('The text changed while the link was made. Nothing was replaced or sent.');
   }
 
