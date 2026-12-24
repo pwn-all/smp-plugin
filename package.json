@@ -25,7 +25,7 @@
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "roosterjs": "9.64.0",
-    "slate": "0.148.2",
+    "slate": "0.148.3",
     "slate-history": "0.148.1",
     "slate-react": "0.148.2"
   }
