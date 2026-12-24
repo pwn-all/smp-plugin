@@ -209,6 +209,15 @@ test('proof-of-work: a time limit of its own, stops when cancelled, and a tab th
   bg.chrome.tabs = { sendMessage: async () => ({ error: 'cancelled' }) };
   await assert.rejects(bg.solvePoW(init, 86400, 'AAAA', { tabId: 1, frameId: 0, opId: 4 }), /cancelled/);
   assert.equal(evaluations, 0, 'the worker started the search over');
+
+  // One minute for all of it: a frozen tab is not waited for, a lost one leaves the rest of the time.
+  bg.setTimeout = (fn, ms, ...args) => setTimeout(fn, ms / 1000, ...args);
+  bg.chrome.tabs = { sendMessage: () => new Promise(() => {}) };
+  await assert.rejects(bg.solvePoW(init, 86400, 'AAAA', { tabId: 1, frameId: 0, opId: 5 }), /took too long/);
+  assert.equal(evaluations, 0);
+  bg.chrome.tabs = { sendMessage: async () => { now += 50_000; throw new Error('the tab is gone'); } };
+  await assert.rejects(bg.solvePoW(init, 86400, 'AAAA', { tabId: 1, frameId: 0, opId: 6 }), /too much proof-of-work/);
+  assert.ok(evaluations <= 11, `${evaluations} s after the 50 of the tab`);
 });
 
 test('right-click on a plain HTTP page: refused, no HTTPS rule that would never run there', async () => {

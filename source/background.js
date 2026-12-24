@@ -445,15 +445,20 @@ async function solvePoW(init, ttl, blobB64, frame = null) {
 
   // Chrome runs an extension's service worker at background priority (Efficiency mode on Windows,
   // crbug.com/367755343), several times slower than a page, so the tab the user is in solves it.
-  // Its answer is checked by the server; if the tab cannot be reached, the worker solves it here.
-  // A tab that gave up (cancelled, out of time) is not tried again.
+  // Its answer is checked by the server; if the tab cannot be reached, the worker solves it here in
+  // the time that is left. A tab that gave up (cancelled, out of time, frozen) is not tried again.
+  const deadline = Date.now() + POW_TIME_LIMIT_MS;
   if (frame) {
-    const found = await chrome.tabs.sendMessage(frame.tabId, { action: 'solvePow', salt: [...salt], init, opId: frame.opId },
-      { frameId: frame.frameId }).catch(() => null);
+    let timer;
+    const found = await Promise.race([
+      chrome.tabs.sendMessage(frame.tabId, { action: 'solvePow', salt: [...salt], init, opId: frame.opId }, { frameId: frame.frameId }).catch(() => null),
+      new Promise(resolve => { timer = setTimeout(resolve, POW_TIME_LIMIT_MS, { error: 'the proof-of-work took too long; try again' }); }),
+    ]);
+    clearTimeout(timer);
     if (found?.error) throw new Error(found.error);
     if (Array.isArray(found) && found.length === init.rounds * POW_NONCE_BYTES) return toB64u(Uint8Array.from(found));
   }
-  return toB64u(await solvePowNonces(salt, init));
+  return toB64u(await solvePowNonces(salt, init, () => false, deadline));
 }
 
 async function encryptNote(plaintext) {

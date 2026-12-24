@@ -4,12 +4,11 @@ const POW_TIME_LIMIT_MS = 60_000; // a server asks for some seconds; its own exp
 // The Argon2id proof-of-work search (secure-notes docs/pow-spec.md §4), shared by the service
 // worker and the content script: `rounds` distinct 8-byte nonces whose Argon2id(nonce, salt) tags
 // start with `bits` zero bits, concatenated. `stopped` tells that nobody waits for the answer any more.
-async function solvePowNonces(salt, { bits, rounds, m, t, p, expiresAt }, stopped = () => false) {
+async function solvePowNonces(salt, { bits, rounds, m, t, p, expiresAt }, stopped = () => false, deadline = Date.now() + POW_TIME_LIMIT_MS) {
   const opts = { m, t, p, tagLength: 32, maxMemoryKib: m };
   const out = new Uint8Array(rounds * 8);
   let found = 0;
   let counter = 0;
-  const deadline = Date.now() + POW_TIME_LIMIT_MS;
   let lastPause = 0;
   try {
     while (found < rounds) {
