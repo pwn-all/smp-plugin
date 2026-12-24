@@ -69,6 +69,8 @@ test('CWE-20: every finding points exactly at its value, in order, never overlap
 test('CWE-250 / CWE-272: the manifest asks for the least privilege', () => {
   const m = JSON.parse(read('manifest.json'));
   assert.equal(m.manifest_version, 3);
+  // Native Ed25519 in WebCrypto, without which no answer of a server can be checked.
+  assert.ok(Number(m.minimum_chrome_version) >= 137, 'minimum_chrome_version');
   assert.deepEqual([...m.permissions].sort(), ['activeTab', 'contextMenus', 'scripting', 'storage']);
   assert.equal(m.host_permissions, undefined, 'sites are asked for one by one (optional_host_permissions)');
   assert.deepEqual(m.optional_host_permissions, ['https://*/*', 'http://localhost/*', 'http://127.0.0.1/*']);
