@@ -28,7 +28,7 @@ function page(values = [], { host = 'app.chat.test', ms = 30_000 } = {}) {
   const window = {
     crypto, URL, URLSearchParams, FormData, File, Blob, Request, Headers, Map, Array, Object, XMLHttpRequest, WebSocket, clearTimeout,
     setTimeout: (fn, ms) => (ms > 5000 ? setTimeout(fn, ms).unref() : setTimeout(fn, ms)),
-    Node: class {}, Window: class {}, Worker: Port, MessagePort: class extends Port {}, BroadcastChannel: class extends Port {},
+    Node: class {}, Window: class {}, Worker: Port, ServiceWorker: class { postMessage(message) { out.push(message); } }, MessagePort: class extends Port {}, BroadcastChannel: class extends Port {},
     location: { hostname: host }, document: { baseURI: `https://${host}/room`, addEventListener() {} },
     navigator: { sendBeacon(url, data) { out.push(data); } },
     addEventListener: (type, fn) => (listeners[type] ||= []).push(fn),
@@ -86,6 +86,8 @@ test('fallback: the secret is found however the app writes its message', async (
   const message = { peer: 7, parts: [`key: ${key}`], bytes: new Uint8Array(2) };
   new window.Worker().postMessage(message);
   assert.deepEqual([out.at(-1).parts[0], out.at(-1).bytes === message.bytes, message.parts[0]], [secured, true, `key: ${key}`]);
+  new window.ServiceWorker().postMessage(message);
+  assert.equal(out.at(-1).parts[0], secured);
 });
 
 test('fallback: only the text with the secret changes, the rest of a request keeps its bytes', async () => {

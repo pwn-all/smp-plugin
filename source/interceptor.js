@@ -907,6 +907,7 @@
   }
 
   patchPostMessageTarget(window.Worker?.prototype);
+  patchPostMessageTarget(window.ServiceWorker?.prototype);
   patchPostMessageTarget(window.MessagePort?.prototype);
   patchPostMessageTarget(window.BroadcastChannel?.prototype);
 

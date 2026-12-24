@@ -360,7 +360,7 @@ async function fetchJson(url, fetchOptions = {}, options = {}) {
     return { response, body };
   } catch (err) {
     if (err?.name === 'AbortError') throw new Error('request timed out');
-    if (err?.name === 'TypeError') throw new Error('could not reach the SecNote server. Check your connection and try again');
+    if (err?.name === 'TypeError') throw new Error('could not reach the SecNote server. Check your connection and try again. On your own server, a proxy in front of it may be dropping the Access-Control-Allow-Origin header');
     throw err;
   } finally {
     clearTimeout(timer);

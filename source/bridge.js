@@ -2275,8 +2275,11 @@ function handleSendKeydown(e) {
   if (checkedSendEvents.has(e)) return;
   checkedSendEvents.add(e);
 
-  if (replaying || !isSendKeyEvent(e)) return;
-  if (isBusy()) { hold(e); return; }
+  if (replaying) return;
+  // Selected text can be encrypted on any site, also where no rule says which key sends.
+  const maySend = isSendKeyEvent(e) || (pendingSend?.selection && e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229);
+  if (maySend && isBusy()) { hold(e); return; }
+  if (!isSendKeyEvent(e)) return;
 
   const isEnter = e.key === 'Enter'; // Alt+S sends again with the Send button
   const modified = e.ctrlKey || e.metaKey || !isEnter;

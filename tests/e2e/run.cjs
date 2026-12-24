@@ -2245,7 +2245,14 @@ for (const svc of SERVICES.filter(s => !s.fallbackOnly && only({ name: `encrypt 
     await page.click('#msg');
     await page.keyboard.type(CHOSEN_LINE, { delay: 0 });
     await selectChosen(page);
-    await encryptFromMenu(page, '#msg');
+    await withServer({ delay: 700 }, async () => {
+      const done = encryptFromMenu(page, '#msg');
+      await page.waitForTimeout(300);
+      await page.keyboard.press('Enter'); // too early: the link is still being made
+      assert.equal(await progressShown(page), true);
+      await done;
+    });
+    assert.deepEqual(posted, []);
     const text = await waitForSecured(page.locator('#msg'), PLAIN_HOST);
     assert.ok(text.startsWith('meet me by the {SC:0001} tonight\nOne-time view of secrets: https://'), text);
 
