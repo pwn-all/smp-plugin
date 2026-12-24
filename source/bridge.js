@@ -1395,6 +1395,7 @@ function isEventFromExtensionUi(e) {
 // send in the middle of the replacement. A bundle stays for a while, and as long as its placeholders
 // are in the composer the user's next press renews it: that press may be the send.
 const FALLBACK_MS = 30_000;
+const OWN_LINE = new RegExp(`\\n?${FOOTER_RE.source}`, 'g');
 let fallback = []; // bundles, the newest first: it has the last word on a value
 
 function armFallback(added = null) {
@@ -1405,8 +1406,13 @@ function armFallback(added = null) {
   }
   fallback = fallback.filter(b => b.until > now).slice(0, 20);
   const items = new Map();
-  for (const { items: list, url, until } of fallback) {
-    for (const item of list) if (!items.has(item.value)) items.set(item.value, { ...item, url, until });
+  for (const { items: list, url, until, text, fields } of fallback) {
+    for (const item of list) {
+      if (items.has(item.value)) continue;
+      const strict = item.chosen && ORDINARY.test(item.value)
+        ? inContext(item, [text, ...fields.map(f => getEditorText(f).replace(OWN_LINE, ''))]) : item.strict;
+      items.set(item.value, { ...item, strict, url, until });
+    }
   }
   window.dispatchEvent(new CustomEvent('secnote-fallback', { detail: JSON.stringify([...items.values()].sort(longestFirst)) }));
 }
@@ -1433,6 +1439,36 @@ const EDGES = {
   word: ['(?<![\\p{L}\\p{N}_+/-]|\\d[.,:]|\\{SC:)', '(?![\\p{L}\\p{N}_+/-]|[.,:]\\d)'],
 };
 const MAX_WORDS = 5000; // about where a pattern of them stops to compile
+const GAP = '(?:\\s|&nbsp;|&#160;|<[^<>]{0,200}>)';
+const literal = word => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[&<>"']/g, c => AS_HTML[c]);
+
+// Selected text that is no secret by its looks: up to three plain words, a mail address, a phone
+// number. The same can stand in other data of a request, such as whom the message is for.
+const ORDINARY = /^(?:(?:\p{Lu}?[\p{Ll}\p{Lo}\p{M}]+|\p{Lu}+)(?:[\s.'’-]+(?=\p{L})|$)){1,3}$|^[^\s@]+@[^\s@]+\.\p{L}+$|^\+[\d\s().-]+$/u;
+
+// There it counts only next to its neighbours in the same line of the message, two words on either
+// side of it, and by itself only where it is a whole line. `texts`: as the message was, and as it is
+// now with the placeholder in it (an editor that keeps the value takes what is typed after it).
+function inContext({ source, placeholder }, texts) {
+  const copy = new RegExp(`${source}|${literal(placeholder)}`, 'gu');
+  const words = part => part.split(/\s+/).filter(Boolean);
+  const join = list => list.map(literal).join(`${GAP}+`);
+  const found = new Set();
+  for (const line of texts.join('\n').split('\n')) {
+    for (const m of line.matchAll(copy)) {
+      const before = line.slice(Math.max(0, m.index - 1000), m.index);
+      const after = line.slice(m.index + m[0].length).slice(0, 1000);
+      const left = words(before).slice(-2), right = words(after).slice(0, 2);
+      const atLeft = left.length ? `(?<=(?<![\\p{L}\\p{N}])${join(left)}${GAP}${/\s$/.test(before) ? '+' : '*'})` : '(?<=(?:^|[\\n>])[^\\S\\n]*)';
+      const atRight = right.length ? `(?=${GAP}${/^\s/.test(after) ? '+' : '*'}${join(right)}(?![\\p{L}\\p{N}]))` : '(?=[^\\S\\n]*(?:$|[\\n<]))';
+      if (left.length === 2) found.add(`${atLeft}${source}`);
+      if (right.length === 2) found.add(`${source}${atRight}`);
+      if (left.length < 2 && right.length < 2) found.add(`${left.length || !right.length ? atLeft : ''}${source}${right.length || !left.length ? atRight : ''}`);
+    }
+  }
+  // shortcut: a word that stands in the message in very many places counts everywhere.
+  return found.size && found.size <= 200 ? `(?=${source})(?:${[...found].join('|')})` : source;
+}
 
 // What to look for in the message `text`: `source` in the composer, `strict` in all the rest.
 // Whitespace matches any whitespace (a PEM block has other line breaks in a mail body than in a
@@ -1440,8 +1476,7 @@ const MAX_WORDS = 5000; // about where a pattern of them stops to compile
 function patternItem({ value, placeholder = null, chosen = false }, text) {
   const words = value.trim().split(/\s+/);
   if (words.length > MAX_WORDS) return null;
-  const core = words.map(word =>
-    word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[&<>"']/g, c => AS_HTML[c])).join('(?:\\s|&nbsp;|<[^<>]{0,200}>)+');
+  const core = words.map(literal).join(`${GAP}+`);
   const within = edges => EDGES[edges].join(core);
   const count = edges => [...text.matchAll(new RegExp(within(edges), 'gu'))].length;
   let edges = 'none', strictEdges = 'none';
@@ -1473,6 +1508,7 @@ function buildBundle(secrets, text, kept = []) {
     items: sorted,
     pattern: patternOf(sorted),
     url: '',
+    text,
     fields: [],
   };
 }

@@ -2228,6 +2228,27 @@ e2e('encrypt selection: while the link is made, a Send that has to wait shows wh
   }
 });
 
+e2e('encrypt selection: a name from the message is left as it is in the address field', async () => {
+  const svc = service('Gmail compose, Send');
+  const { page } = await openService(svc);
+  try {
+    await page.locator(svc.editor).click();
+    await page.keyboard.type('please ask Anna about it', { delay: 0 });
+    for (let i = 0; i < ' about it'.length; i++) await page.keyboard.press('ArrowLeft');
+    for (let i = 0; i < 'Anna'.length; i++) await page.keyboard.press('Shift+ArrowLeft');
+    await encryptFromMenu(page, svc.editor);
+    await waitForSecured(page.locator(svc.editor), svc.name);
+    await fillFields(page, { fields: [[svc.fields[0][0], 'Anna Schmidt <anna@corp.example>'], svc.fields[1]] });
+    const before = sent.length;
+    await triggerSend(page, svc);
+    const mail = new URLSearchParams((await waitForSent(before, 'mail.google.com', 5000))[0].body);
+    assert.equal(mail.get('to'), 'Anna Schmidt <anna@corp.example>');
+    assert.match(mail.get('body'), /please ask \{SC:0001\} about it/);
+  } finally {
+    await page.close();
+  }
+});
+
 e2e('encrypt selection: text typed on to the selection meanwhile is left alone', async () => {
   const svc = service('Custom: Mattermost');
   const { page } = await openService(svc);

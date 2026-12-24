@@ -37,7 +37,7 @@ function page(values = [], { host = 'app.chat.test', ms = 30_000 } = {}) {
   window.window = window;
   vm.runInNewContext(interceptor, window);
   const armed = []; // what the page world was told, each time
-  const { buildBundle, armFallback } = vm.runInNewContext(`${between('const AS_HTML', 'function textToHtml')}
+  const { buildBundle, armFallback } = vm.runInNewContext(`${between('const FOOTER_RE', 'function maskSecNoteFooter')}${between('const AS_HTML', 'function textToHtml')}
     ${between('const FALLBACK_MS', 'function disarmFallback').replace('30_000', ms)}; ({ buildBundle, armFallback })`, {
     window: { dispatchEvent: e => { armed.push(JSON.parse(e.detail)); listeners['secnote-fallback'][0](e); } },
     CustomEvent: class { constructor(type, { detail }) { this.detail = detail; } },
@@ -116,9 +116,38 @@ test('fallback: a KEY=value message stays readable; the names in the app\'s own 
   const form = new FormData();
   form.append('text', 'DB_PASSWORD=Kx9-mQ2vLp7zT');
   assert.equal((await post(form)).get('text'), `DB_PASSWORD={SC:0001}${footer()}`);
-  const selected = page();
-  selected.arm(['message'], { chosen: true, text: 'the message' });
-  assert.equal(await selected.post('{"message" : "ok", "to":"message"}'), `{"message" : "ok", "to":"{SC:0001}${footer().replace('\n', '\\n')}"}`);
+});
+
+test('fallback: a selected ordinary word counts in the message only, not in the other data of a request', async () => {
+  const inJson = footer().replace('\n', '\\n');
+  const select = (value, text, fields) => { const p = page(); p.arm([value], { chosen: true, text, fields }); return p; };
+  // Selected, the message, what must stay as it is, how the raw message leaves the page after all.
+  for (const [value, text, others, raw, secured] of [
+    ['Anna', 'please call Anna about the release', ['Anna Schmidt', 'Anna', 'Hanna', 'call Anna'],
+      'please call Anna about the release', 'please call {SC:0001} about the release'],
+    ['Anna', 'Anna, please call me', ['Anna Schmidt', 'Anna'], 'Anna, please call me', '{SC:0001}, please call me'],
+    ['Anna', 'Hi all,\nask Anna now\nthanks', ['Anna Schmidt', 'ask Anna Schmidt'], 'ask Anna now', 'ask {SC:0001} now'],
+    ['message', 'the message', ['message', 'message 7'], 'the message', 'the {SC:0001}'],
+    ['swordfish', 'the password is\nswordfish\nbye', ['swordfish 7', 'a swordfish'], '<p>the password is</p><p>swordfish</p>', '<p>the password is</p><p>{SC:0001}</p>'],
+    ['Anna', 'Anna', ['Anna Schmidt', 'to Anna'], 'Anna', '{SC:0001}'],
+    ['Anna Schmidt', 'ask Dr Anna Schmidt', ['Anna Schmidt <anna@corp.example>'], '<p>ask <b>Dr</b>&nbsp;Anna Schmidt</p>', '<p>ask <b>Dr</b>&nbsp;{SC:0001}</p>'],
+    ['anna@corp.example', 'her new address: anna@corp.example', ['anna@corp.example'], 'her new address: anna@corp.example', 'her new address: {SC:0001}'],
+  ]) {
+    const { post } = select(value, text);
+    const same = JSON.stringify({ [value]: 1, to: others });
+    assert.equal(await post(same), same, text);
+    assert.equal(await post(JSON.stringify({ to: others[0], body: raw })), `{"to":${JSON.stringify(others[0])},"body":"${secured}${inJson}"}`, text);
+  }
+  // An app that sends each line by itself.
+  assert.equal(await select('swordfish', 'the password is\nswordfish').post('{"lines":["the password is","swordfish"]}'), `{"lines":["the password is","{SC:0001}${inJson}"]}`);
+  // An editor that keeps its own text takes what is typed after the replacement: the neighbours are new.
+  const field = { isConnected: true, text: `{SC:0001}\nOne-time view of secrets: ${LINK}` };
+  const typed = select('swordfish', 'swordfish', [field]);
+  field.text += ' is the password';
+  typed.renew(); // the press that sends
+  assert.equal(await typed.post('swordfish is the password'), `{SC:0001} is the password${footer()}`);
+  // What looks like a secret counts wherever it stands, as before.
+  assert.equal(await select('hunter2-Kx', 'use hunter2-Kx today').post('{"runs":["hunter2-Kx"]}'), `{"runs":["{SC:0001}${inJson}"]}`);
 });
 
 test('fallback: a selected number counts on its own only, a code with a dash before it still counts', async () => {
