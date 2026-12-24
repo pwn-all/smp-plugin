@@ -14,6 +14,7 @@ const vector = require('./fixtures/pow-argon2id-vector.json');
 function loadBackground({ fetchImpl = fetch, stored = {} } = {}) {
   const store = { ...stored };
   const listeners = [];
+  const permissionEvents = [];
   const ctx = {
     console, crypto, TextEncoder, TextDecoder, URL, URLSearchParams, AbortController, setTimeout, clearTimeout,
     btoa, atob, Uint8Array, Uint32Array, DataView, Number, Math, Date, Promise, Error, JSON,
@@ -24,6 +25,10 @@ function loadBackground({ fetchImpl = fetch, stored = {} } = {}) {
       storage: {
         sync: {
           get(defaults, cb) {
+            if (ctx.failReads) {
+              setTimeout(() => { ctx.chrome.runtime.lastError = { message: ctx.failReads }; cb(); delete ctx.chrome.runtime.lastError; }, 0);
+              return;
+            }
             const out = {};
             for (const [k, v] of Object.entries(defaults)) out[k] = k in store ? structuredClone(store[k]) : v;
             setTimeout(cb, 0, out);
@@ -37,9 +42,14 @@ function loadBackground({ fetchImpl = fetch, stored = {} } = {}) {
         },
         onChanged: { addListener() {} },
       },
+      permissions: { onAdded: { addListener: fn => permissionEvents.push(fn) }, onRemoved: { addListener() {} },
+        contains: ({ origins }, cb) => cb(origins.every(o => ctx.access.has(o))),
+        remove: ({ origins }, cb) => { origins.forEach(o => ctx.access.delete(o)); cb(true); } },
     },
+    access: new Set(), // the sites Chrome gives access to
   };
   ctx.self = ctx;
+  ctx.permissionsAdded = () => permissionEvents.forEach(fn => fn());
   // Web Locks: one holder at a time.
   let held = Promise.resolve();
   ctx.navigator = { locks: { request: (name, fn) => { const run = held.then(fn); held = run.catch(() => {}); return run; } } };
@@ -162,8 +172,10 @@ test('the two newest patterns can be switched off one by one; settings from befo
 test('a setting that was not saved is no success, and a 51st custom site is refused', async () => {
   const bg = loadBackground({ stored: { trustedApiKeys: { 'https://notes.example.com': 'A'.repeat(43) },
     customRules: Array.from({ length: 50 }, (_, i) => ({ id: `r${i}`, pattern: `*://chat${i}.example.com/**`, enabled: false })) } });
+  for (const host of ['one.more.example', 'chat7.example.com']) bg.access.add(`https://${host}/*`);
   const full = await bg.send({ action: 'addCustomSite', host: 'one.more.example' });
   assert.deepEqual([full.success, /up to 50 custom sites/.test(full.error)], [false, true], JSON.stringify(full));
+  assert.deepEqual([...bg.access], ['https://chat7.example.com/*'], 'the access just given for the refused site stays');
   assert.equal(bg.store.customRules.length, 50);
   assert.equal((await bg.send({ action: 'addCustomSite', host: 'chat7.example.com' })).success, true, 'one of the 50 can be switched on again');
   assert.equal(bg.store.customRules[7].enabled, true);
@@ -174,6 +186,57 @@ test('a setting that was not saved is no success, and a 51st custom site is refu
     const resp = await bg.send(msg);
     assert.deepEqual([resp.success, /not saved: QUOTA/.test(resp.error)], [false, true], `${msg.action}: ${JSON.stringify(resp)}`);
   }
+  assert.ok(bg.access.has('https://chat7.example.com/*'));
+});
+
+test('settings that cannot be read: every question gets an answer, and nothing is overwritten', { timeout: 5000 }, async () => {
+  const stored = { customRules: [{ id: 'r', pattern: '*://chat.example.com/**' }], trustedApiKeys: { 'https://notes.example.com': 'A'.repeat(43) } };
+  const bg = loadBackground({ stored });
+  bg.failReads = 'IO error';
+  assert.equal(await bg.send({ action: 'getSettings' }), null, 'the guard keeps what it has');
+  for (const msg of [{ action: 'getTrustedKeys' }, { action: 'secureText', text: 'x' }, { action: 'refreshContentScripts' }, { action: 'addCustomSite', host: 'two.example.com' },
+    { action: 'trustPubkey', endpoint: 'https://other.example.com', pubkey: 'B'.repeat(43) }, { action: 'testEndpoint', endpoint: 'https://other.example.com' }]) {
+    const resp = await bg.send(msg);
+    assert.deepEqual([resp.success, /not read: IO error/.test(resp.error)], [false, true], `${msg.action}: ${JSON.stringify(resp)}`);
+  }
+  assert.deepEqual(JSON.parse(JSON.stringify(bg.store)), stored);
+});
+
+test('access given back to a site: its scripts are registered and its open tabs guarded; the clicked frame is asked', async () => {
+  const bg = loadBackground({ stored: { customRules: [{ id: 'r', pattern: '*://chat.example.com/**', inputType: 'div' }] } });
+  let registered = [], injected = [];
+  bg.chrome.scripting = {
+    getRegisteredContentScripts: (_, cb) => cb(registered),
+    unregisterContentScripts: (_, cb) => { registered = []; cb(); },
+    updateContentScripts: (_, cb) => cb(),
+    registerContentScripts: (scripts, cb) => { registered = scripts; cb(); },
+    insertCSS: async () => {},
+    executeScript: async ({ target, files, args }) => {
+      if (files) injected.push([target.tabId, files.at(-1)]);
+      return files || args ? [] : [{ frameId: 0, result: false }];
+    },
+  };
+  const asked = [];
+  bg.chrome.tabs = { query: async ({ url }) => (url[0] === 'https://chat.example.com/*' ? [{ id: 7 }] : []),
+    sendMessage: async (tabId, msg, { frameId }) => { asked.push(frameId); return { active: true }; } };
+  const settled = () => new Promise(r => setTimeout(r, 30));
+  const guarded = [[7, 'interceptor.js'], [7, 'bridge.js']];
+
+  bg.permissionsAdded(); // for another site
+  await settled();
+  assert.deepEqual([registered.length, injected], [0, []]);
+  bg.access.add('https://chat.example.com/*');
+  bg.permissionsAdded(); // in Chrome's own settings
+  await settled();
+  assert.deepEqual([registered.length, injected], [2, guarded]);
+  injected = [];
+  assert.equal((await bg.send({ action: 'refreshContentScripts' })).success, true); // from Settings, where the rule was on all the time
+  assert.deepEqual(injected, guarded);
+
+  const event = { menuItemId: 'smp-add-site', editable: true, pageUrl: 'https://shop.example.com/', frameUrl: 'https://chat.example.com/widget', frameId: 5 };
+  bg.chrome.permissions.request = (_, cb) => cb(true);
+  await bg.addSiteFromContextMenu(event, { id: 7 });
+  assert.deepEqual(asked, [5]);
 });
 
 test('changes to the trusted keys and the sites made at the same time all stay', async () => {
@@ -238,6 +301,7 @@ test('concurrent custom-site refreshes do not register duplicate script IDs', as
     cb(); delete bg.chrome.runtime.lastError;
   }, 1);
   bg.chrome.permissions = { contains: (_, cb) => cb(true) };
+  bg.chrome.tabs = { query: async () => [] };
   bg.chrome.scripting = {
     getRegisteredContentScripts: (_, cb) => setTimeout(() => cb([...registered.values()]), 1),
     unregisterContentScripts: ({ ids }, cb) => later(cb, () => ids.forEach(id => registered.delete(id))),

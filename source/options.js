@@ -185,7 +185,10 @@ function showSaveStatus(text, isError = false) {
 }
 
 function storageGet(keys) {
-  return new Promise(resolve => chrome.storage.sync.get(keys, resolve));
+  return new Promise((resolve, reject) => chrome.storage.sync.get(keys, values => {
+    const err = chrome.runtime.lastError;
+    if (err) reject(new Error(err.message)); else resolve(values);
+  }));
 }
 
 function storageSet(values) {
@@ -250,7 +253,8 @@ let trustedKeys = [];
 
 async function loadTrustedKeys() {
   const resp = await sendMessage({ action: 'getTrustedKeys' });
-  trustedKeys = resp?.keys ?? [];
+  if (!resp?.success) showSaveStatus(`The trusted keys were not read: ${resp?.error || 'no answer from the extension'}`, true);
+  trustedKeys = resp?.keys ?? trustedKeys;
   renderKeyBadge();
 }
 
@@ -273,13 +277,14 @@ function renderKeyBadge() {
 
 // What a test said, and the key it offers to trust, are about the server that was in the field then.
 let testRun = 0;
-$('apiEndpoint').addEventListener('input', () => {
+function endpointChanged() {
   testRun++;
   hideTofuPanel();
   $('testResult').textContent = '';
   $('testResult').className = '';
   renderKeyBadge();
-});
+}
+$('apiEndpoint').addEventListener('input', endpointChanged);
 
 $('keyCopyBtn').addEventListener('click', async () => {
   try {
@@ -324,12 +329,14 @@ $('tofuDismissBtn').addEventListener('click', hideTofuPanel);
 $('tofuTrustBtn').addEventListener('click', async () => {
   if (!pendingTofu) return;
   const trustBtn = $('tofuTrustBtn');
+  const run = testRun;
   trustBtn.disabled = true;
   const resp = await sendMessage({ action: 'trustPubkey', ...pendingTofu });
   trustBtn.disabled = false;
+  if (resp?.success) await loadTrustedKeys();
+  if (run !== testRun) return; // another server is in the field by now
   if (resp?.success) {
     hideTofuPanel();
-    await loadTrustedKeys();
     $('testResult').textContent = '✓ Server trusted — key pinned';
     $('testResult').className = 'ok';
   } else {
@@ -568,7 +575,8 @@ async function handleAddSiteRequest() {
   const host = params.get('add-site');
   if (!host) return;
   history.replaceState(null, '', location.pathname);
-  const tabId = /^\d+$/.test(params.get('tab') || '') ? Number(params.get('tab')) : null;
+  const number = name => (/^\d+$/.test(params.get(name) || '') ? Number(params.get(name)) : undefined);
+  const [tabId, frameId] = [number('tab'), number('frame')];
   const origins = customRuleInjectionMatches(`*://${host}/**`);
   if (!origins.length) return;
   const dlg = $('addSiteDlg');
@@ -578,7 +586,7 @@ async function handleAddSiteRequest() {
     if (dlg.returnValue !== 'ok') return;
     try {
       if (!(await requestOrigins(origins))) { showSaveStatus('Permission denied', true); return; }
-      const resp = await sendMessage({ action: 'addCustomSite', host, tabId });
+      const resp = await sendMessage({ action: 'addCustomSite', host, tabId, frameId });
       if (resp?.success) showSaveStatus(`✓ ${host} added`);
       else showSaveStatus(resp?.error || 'Failed to add the site', true);
     } catch (err) {
@@ -600,9 +608,18 @@ function applyForm(settings) {
   setCheckedPatterns(normalizeEnabledPatterns(settings.enabledPatterns, settings.patternsVersion));
 }
 
-chrome.storage.sync.get(DEFAULTS, settings => {
-  const storageError = chrome.runtime.lastError;
-  if (storageError) console.warn('Failed to load settings from chrome.storage.sync:', storageError.message || storageError);
+// Until the settings are read, the form shows none of them, and saving it would overwrite them.
+async function load() {
+  $('saveBtn').disabled = $('resetBtn').disabled = true;
+  let settings;
+  try {
+    settings = await storageGet(DEFAULTS);
+  } catch (err) {
+    showSaveStatus(`Your settings were not read: ${err.message}. Trying again…`, true);
+    setTimeout(load, 3000);
+    return;
+  }
+  $('saveBtn').disabled = $('resetBtn').disabled = false;
   applyForm(settings);
   customRules = Array.isArray(settings.customRules) ? settings.customRules : [];
   disabledBuiltins = Array.isArray(settings.disabledBuiltins) ? settings.disabledBuiltins : [];
@@ -610,7 +627,8 @@ chrome.storage.sync.get(DEFAULTS, settings => {
   renderCustomPills();
   loadTrustedKeys();
   handleAddSiteRequest();
-});
+}
+load();
 
 // ─── Save (server, behavior, patterns; sites save on click) ───────────────────
 
@@ -651,8 +669,6 @@ $('saveBtn').addEventListener('click', async () => {
 
 $('resetBtn').addEventListener('click', () => {
   applyForm(DEFAULTS);
-  testRun++;
-  hideTofuPanel();
-  renderKeyBadge();
+  endpointChanged();
   showSaveStatus('Defaults restored — press Save settings to keep them');
 });

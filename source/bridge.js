@@ -789,8 +789,11 @@ function safeSend(msg) {
   });
 }
 
-async function loadSettings() {
-  settings = await safeSend({ action: 'getSettings' }).catch(() => null);
+async function loadSettings(attempt = 0) {
+  const stored = await safeSend({ action: 'getSettings' }).catch(() => null);
+  // Not read: what was in force stays (at the start every built-in site with all patterns).
+  if (!stored && attempt < 5 && chrome.runtime?.id) setTimeout(loadSettings, 1000 * 2 ** attempt, attempt + 1);
+  settings = stored || settings;
   scans = new WeakMap();
   // Switched off in Settings: drop the flags that make interceptor.js hold a send back.
   if (!isActiveSite()) {

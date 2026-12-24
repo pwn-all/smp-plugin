@@ -487,7 +487,10 @@ async function getIconDataUrl() {
 }
 
 function storageGet(keys) {
-  return new Promise(resolve => chrome.storage.sync.get(keys, resolve));
+  return new Promise((resolve, reject) => chrome.storage.sync.get(keys, values => {
+    const err = chrome.runtime.lastError;
+    if (err) reject(new Error(`the settings were not read: ${err.message}`)); else resolve(values);
+  }));
 }
 
 function storageSet(values) {
@@ -895,7 +898,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg?.action === 'getSettings') {
-    getSettings().then(sendResponse);
+    getSettings().then(sendResponse, () => sendResponse(null));
     return true;
   }
 
@@ -923,7 +926,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg?.action === 'getTrustedKeys') {
-    getAllTrustedKeys().then(keys => sendResponse({ success: true, keys }));
+    getAllTrustedKeys().then(keys => sendResponse({ success: true, keys }), err => sendResponse({ success: false, error: err.message }));
     return true;
   }
 
@@ -944,7 +947,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       try {
         const url = new URL(`https://${msg.host}/`);
         if (builtinSiteFor(url) || !customRuleInjectionMatches(customRuleForHost(url.hostname).pattern).length) throw new Error('not a custom site');
-        await addCustomSite(url.hostname, msg.tabId);
+        await addCustomSite(url.hostname, msg.tabId, msg.frameId);
         sendResponse({ success: true });
       } catch (err) {
         sendResponse({ success: false, error: err.message });
@@ -957,6 +960,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     (async () => {
       try {
         await refreshCustomContentScripts();
+        await guardOpenTabs(); // the access came back to a rule that was on all the time
         sendResponse({ success: true });
       } catch (err) {
         sendResponse({ success: false, error: err.message || 'Failed to refresh content scripts' });
@@ -991,26 +995,39 @@ function customRuleForHost(host) {
 }
 
 // Adds (or re-enables) the custom rule for a host, starts guarding the open tab without a reload and
-// says there whether that worked.
-async function addCustomSite(host, tabId) {
+// says there whether that worked: in the frame of the clicked field.
+async function addCustomSite(host, tabId, frameId = 0) {
   const rule = customRuleForHost(host);
-  await updateStored({ customRules: [] }, (rules = []) => {
-    if (rules.some(r => r?.pattern === rule.pattern)) return rules.map(r => (r?.pattern === rule.pattern ? { ...r, enabled: true } : r));
-    if (rules.length >= MAX_CUSTOM_RULES) throw new Error(`SMP protects up to ${MAX_CUSTOM_RULES} custom sites. Remove one in Settings first.`);
-    return [...rules, { id: `rule_${toB64u(crypto.getRandomValues(new Uint8Array(6)))}`, ...rule }];
-  });
+  try {
+    await updateStored({ customRules: [] }, (rules = []) => {
+      if (rules.some(r => r?.pattern === rule.pattern)) return rules.map(r => (r?.pattern === rule.pattern ? { ...r, enabled: true } : r));
+      if (rules.length >= MAX_CUSTOM_RULES) throw new Error(`SMP protects up to ${MAX_CUSTOM_RULES} custom sites. Remove one in Settings first.`);
+      return [...rules, { id: `rule_${toB64u(crypto.getRandomValues(new Uint8Array(6)))}`, ...rule }];
+    });
+  } catch (err) {
+    await releaseUnusedAccess(rule).catch(() => {});
+    throw err;
+  }
   await refreshCustomContentScripts();
   if (!Number.isInteger(tabId)) return;
   await injectGuardNow(tabId);
-  await showPageToast(tabId, await isGuarded(tabId)
+  await showPageToast(tabId, await isGuarded(tabId, frameId)
     ? `SMP now protects messages on ${host}.`
     : `Reload this page: SMP protects messages on ${host} from then on.`);
 }
 
+// Chrome gave access to the site before its rule was refused: give back what no rule needs.
+async function releaseUnusedAccess(rule) {
+  const { customRules } = await storageGet({ customRules: [] });
+  const needed = new Set(customRules.flatMap(r => customRuleInjectionMatches(r?.pattern)));
+  const origins = customRuleInjectionMatches(rule.pattern).filter(o => !needed.has(o));
+  if (origins.length) await new Promise(resolve => chrome.permissions.remove({ origins }, () => resolve(chrome.runtime.lastError)));
+}
+
 // The guard of a frame answers once it has read the settings and found a rule for its site.
-async function isGuarded(tabId) {
+async function isGuarded(tabId, frameId) {
   for (let i = 0; i < 20; i++) {
-    const answer = await chrome.tabs.sendMessage(tabId, { action: 'guardStatus' }).catch(() => null);
+    const answer = await chrome.tabs.sendMessage(tabId, { action: 'guardStatus' }, { frameId }).catch(() => null);
     if (answer?.active) return true;
     await new Promise(r => setTimeout(r, 100));
   }
@@ -1087,8 +1104,10 @@ function addSiteFromContextMenu(info, tab) {
   const host = url.hostname;
   const origins = customRuleInjectionMatches(customRuleForHost(host).pattern);
   if (!origins.length) return showPageToast(tabId, 'SMP works on HTTPS sites only.');
-  const added = () => addCustomSite(host, tabId);
-  const askInSettings = () => chrome.tabs.create({ url: chrome.runtime.getURL(`options.html#add-site=${encodeURIComponent(host)}&tab=${tabId ?? ''}`) });
+  // A frame without an address of its own belongs to the page.
+  const frameId = /^https?:/.test(info.frameUrl || '') ? info.frameId ?? 0 : 0;
+  const added = () => addCustomSite(host, tabId, frameId);
+  const askInSettings = () => chrome.tabs.create({ url: chrome.runtime.getURL(`options.html#add-site=${encodeURIComponent(host)}&tab=${tabId ?? ''}&frame=${frameId}`) });
   let request;
   try {
     request = new Promise((resolve, reject) => chrome.permissions.request({ origins }, granted => {
@@ -1143,6 +1162,11 @@ chrome.runtime.onInstalled.addListener(() => {
 chrome.runtime.onStartup.addListener(() => {
   refreshCustomContentScripts().catch(() => {});
 });
+
+// Access to a custom site given or withdrawn in Chrome's own settings.
+for (const event of [chrome.permissions?.onAdded, chrome.permissions?.onRemoved]) {
+  event?.addListener(() => refreshCustomContentScripts().then(guardOpenTabs).catch(() => {}));
+}
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== 'sync') return;
