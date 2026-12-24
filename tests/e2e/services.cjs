@@ -200,7 +200,7 @@ const SERVICES = [
         btn.disabled = !model.trim();
       });
       const send = () => { if (!model.trim()) return; __send(model); ed.innerHTML = '<div><br></div>'; model = ''; btn.disabled = true; };
-      ed.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
+      ed.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); send(); } });
       btn.addEventListener('click', send);`,
     editor: '.hj99tb.editable',
     send: 'enter',

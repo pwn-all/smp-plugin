@@ -362,7 +362,9 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
     before = sent.length;
     await page.keyboard.press('Enter');
     await page.locator('#secureBtn').click({ timeout: 5000 });
-    const secured = await waitForSent(before, host);
+    await waitForSent(before, host);
+    await page.waitForTimeout(500);
+    const secured = sentSince(before, host);
     assert.equal(secured.length, 1);
     const note = new URLSearchParams(secured[0].body).get('note');
     assert.ok(!decode(secured[0].body).includes(SECRETS.dbPassword), `raw secret left the page: ${note}`);
@@ -544,8 +546,9 @@ const CREDENTIALS = { email: 'ops@corp.example', phone: '+1 415 555 0100', apiKe
     const before = sent.length;
     await page.keyboard.press('Enter');
     await page.frameLocator('iframe').locator('#secureBtn').click({ timeout: 5000 });
-    const payloads = await waitForSent(before, 'chat.google.com');
-    await page.waitForTimeout(700);
+    await waitForSent(before, 'chat.google.com');
+    await page.waitForTimeout(700); // catch duplicate sends
+    const payloads = sentSince(before, 'chat.google.com');
     assert.equal(payloads.length, 1);
     const raw = assertNoRawSecrets('Google Chat in Gmail', payloads);
     assert.match(raw, LINK_RE);
@@ -1160,10 +1163,14 @@ e2e('Google Chat: an Enter that picks an input-method candidate is no send', asy
   const svc = service('Google Chat (');
   const { page } = await openService(svc);
   try {
-    await typeMessage(page, svc, [`password: ${SECRETS.password}`]);
+    const text = `password: ${SECRETS.password}`;
+    await typeMessage(page, svc, [text]);
+    const before = sent.length;
     const cdp = await context.newCDPSession(page);
     await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 229 });
     await assertNoDialog(page, 'input method');
+    assert.equal(sentSince(before, new URL(svc.url).host).length, 0);
+    assert.equal((await editorText(page.locator(svc.editor))).trim(), text);
   } finally {
     await page.close();
   }
@@ -1528,7 +1535,9 @@ e2e('security: CWE-352 "Replace secrets without asking" works for the user\'s ow
     let before = sent.length;
     await typeMessage(page, slack, LINES.slice(0, 2));
     await page.keyboard.press('Enter');
-    const raw = await waitForSent(before, 'app.slack.com', 5000);
+    await waitForSent(before, 'app.slack.com', 5000);
+    await page.waitForTimeout(500);
+    const raw = sentSince(before, 'app.slack.com');
     assert.equal(await page.locator('#secnote-guard-host').count(), 0, 'switched off, yet the dialog opened');
     assert.equal(raw.length, 1, 'switched off: the app sends as it would without SMP');
 
@@ -1895,8 +1904,9 @@ for (const svc of SERVICES.filter(s => !s.fallbackOnly && only({ name: `encrypt 
       await fillFields(page, svc);
       const before = sent.length;
       await triggerSend(page, svc);
-      const payloads = await waitForSent(before, host);
-      await page.waitForTimeout(500);
+      await waitForSent(before, host);
+      await page.waitForTimeout(500); // catch duplicate sends
+      const payloads = sentSince(before, host);
       assert.equal(await guardShadow(page), false, `${svc.name}: the dialog opened for secured text`);
       assert.equal(payloads.length, 1, `${svc.name}: expected one send, got ${payloads.length}`);
       const raw = payloads.map(p => p.body).join('\n');
