@@ -652,6 +652,7 @@ const checkedSendEvents = new WeakSet();
 //   kept                   the values the user chose to send as they are
 //   secured, edited        the replacement is done; the text had changed by then
 //   shorter                what to tell when the server keeps the note for less than was asked
+//   working                a note is being made or put into the text
 // While it is set every other send waits. Cancel clears it, and work still running for it stops at
 // the next `op !== pendingSend`.
 let pendingSend = null;
@@ -836,20 +837,25 @@ function replay(op, act) {
 // The whole keystroke: some composers send on keypress (React onKeyPress, chatscope) or check
 // keyCode/which === 13 (jQuery-era apps).
 function pressEnter(op) {
-  const { editor, keyEvent: { ctrlKey, metaKey } } = op;
-  const init = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, ctrlKey, metaKey,
+  const { editor, keyEvent } = op;
+  const init = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, ...keyEvent,
     bubbles: true, cancelable: true, composed: true }; // composed: out of a shadow root, like a real key
-  const text = getEditorText(editor);
   replay(op, () => {
     if (editor.dispatchEvent(new KeyboardEvent('keydown', init))) {
       editor.dispatchEvent(new KeyboardEvent('keypress', { ...init, charCode: 13 }));
     }
     editor.dispatchEvent(new KeyboardEvent('keyup', init));
   });
-  // Some apps take keys only from the keyboard, and in some Enter just starts a new line.
-  setTimeout(() => {
-    if (!pendingSend && text.trim() && editor.isConnected && getEditorText(editor) === text) leaveSendToUser(op, 'If it was not sent, press Enter or Send again.');
-  }, 1000);
+}
+
+// Some apps take keys and clicks only from the user, and in some Enter just starts a new line: a
+// message that is still there after our press must not look like a sent one.
+function watchSent(op, ms) {
+  const { editor } = op;
+  const text = getEditorText(editor);
+  if (text.trim()) setTimeout(() => {
+    if (!pendingSend && editor.checkVisibility() && getEditorText(editor) === text) leaveSendToUser(op, 'If it was not sent, press Enter or Send again.');
+  }, ms);
 }
 
 // The text stays in the composer and the user's own next Enter or click sends it.
@@ -900,6 +906,7 @@ function finishSend(op) {
   }
 
   if (op.shorter) showManualSendHint(editor, `Secured.${op.shorter}`);
+  watchSent(op, keyEvent ? 1000 : 3000);
   // interceptor.js (page world) holds a send of its own accord while the editor is marked.
   const marked = isGuardedChatEditor(editor);
   if (marked) editor.dataset.secnoteAllowSendOnce = '1';
@@ -984,7 +991,7 @@ function fieldToScan() {
 
 let modalHost = null;
 let modalKeyHandler = null;
-let modalKeyDoc = null;
+let modalKeyDocs = [];
 
 // Design tokens shared with options.html and popup.html. The page's own color scheme does not
 // reach these shadow roots (all: initial), so light-dark() follows the system theme.
@@ -1181,6 +1188,14 @@ function escHtml(s) {
     .replace(/'/g, '&#39;');
 }
 
+// A page's modal <dialog> (SnappyMail's compose window) makes everything outside it inert and is above
+// it, so what SMP shows goes inside it; the composer, inside it too, stays editable for the replacement.
+function uiParent(editor, doc = document) {
+  let pageModal = null;
+  try { pageModal = editor?.closest?.('dialog:modal') || [...doc.querySelectorAll('dialog:modal')].pop() || null; } catch {}
+  return pageModal || doc.documentElement;
+}
+
 function showModal(op, secrets, error = null) {
   hideModal();
   hideButtonProgress();
@@ -1192,11 +1207,7 @@ function showModal(op, secrets, error = null) {
 
   modalHost = targetDoc.createElement('div');
   modalHost.id = 'secnote-guard-host';
-  // A page's modal <dialog> (SnappyMail's compose window) makes everything outside it inert, so
-  // the confirmation goes inside it; the composer, inside it too, stays editable for the replacement.
-  let pageModal = null;
-  try { pageModal = editor?.closest?.('dialog:modal') || [...targetDoc.querySelectorAll('dialog:modal')].pop() || null; } catch {}
-  (pageModal || targetDoc.documentElement).appendChild(modalHost);
+  uiParent(editor, targetDoc).appendChild(modalHost);
 
   const shadow = modalHost.attachShadow({ mode: 'open' });
   shadow.innerHTML = `<style>${MODAL_CSS}</style>${buildModalHTML(secrets, ttl, op.kept)}`;
@@ -1223,16 +1234,16 @@ function showModal(op, secrets, error = null) {
   overlay.addEventListener('click', e => { if (e.target === overlay) cancelScan(); });
   closeBtn.addEventListener('click', cancelScan);
   cancelBtn.addEventListener('click', cancelScan);
-  // Escape cancels wherever the focus is (it usually stays in the page's composer), and the page
-  // does not see that key press.
+  // Escape cancels wherever the focus is (it usually stays in the page's composer, which can be in a
+  // frame), and the page does not see that key press.
   modalKeyHandler = e => {
     if (e.key !== 'Escape' || cancelBtn.disabled) return;
     e.preventDefault();
     e.stopImmediatePropagation();
     cancelScan();
   };
-  modalKeyDoc = targetDoc;
-  targetDoc.addEventListener('keydown', modalKeyHandler, true);
+  modalKeyDocs = [...new Set([targetDoc, document, editor.ownerDocument])];
+  for (const doc of modalKeyDocs) doc.addEventListener('keydown', modalKeyHandler, true);
 
   // Keys pressed in the dialog are not for the page: mail apps send on Ctrl+Enter anywhere in it.
   for (const type of ['keydown', 'keypress', 'keyup']) overlay.addEventListener(type, e => e.stopPropagation());
@@ -1268,8 +1279,31 @@ function showModal(op, secrets, error = null) {
 
 function hideModal() {
   if (modalHost) { modalHost.remove(); modalHost = null; }
-  if (modalKeyHandler) { modalKeyDoc?.removeEventListener('keydown', modalKeyHandler, true); modalKeyHandler = modalKeyDoc = null; }
+  for (const doc of modalKeyDocs) doc.removeEventListener('keydown', modalKeyHandler, true);
+  modalKeyDocs = [];
 }
+
+// Whether another send is still being held. Only as long as the user can see that: the page can take
+// the dialog away together with its own compose window, and then nothing would be sent any more.
+function isBusy() {
+  if (!pendingSend) return false;
+  if (modalHost?.checkVisibility()) {
+    const parent = uiParent(pendingSend.editor, modalHost.ownerDocument);
+    if (modalHost.parentNode !== parent) parent.appendChild(modalHost); // the page opened a window over it
+    return true;
+  }
+  if (pendingSend.working) {
+    if (!progressHost?.checkVisibility()) showButtonProgress();
+    return true;
+  }
+  hideModal();
+  endOperation();
+  return false;
+}
+
+// The page is left, or the frame of this composer is removed: its dialog, which can be in the page
+// around it, would stay there with dead buttons.
+window.addEventListener('pagehide', () => { hideModal(); endOperation(); });
 
 // The dialog of a frame's script can sit in this document (iframe composers), so match it by id.
 function isEventFromExtensionUi(e) {
@@ -1907,10 +1941,13 @@ async function secureFindings(op, secrets, onReplace = () => {}) {
 // Secures and sends; when that fails, the dialog shows why and what is left to decide.
 async function secureAndSend(op, secrets, onReplace) {
   let error = null;
+  op.working = true;
   try {
     if (!await secureFindings(op, secrets, onReplace)) return;
   } catch (err) {
     error = err?.message || 'Unknown error';
+  } finally {
+    op.working = false;
   }
   if (op !== pendingSend) return;
   if (!error) {
@@ -1945,11 +1982,12 @@ async function encryptSelection() {
   const editor = resolveEditorElement(deepActiveElement());
   const value = editor ? selectedEditorText(editor) : '';
   if (!value) return { success: false, error: 'Select the text to encrypt in a message field first.' };
-  if (pendingSend) return { success: false, error: 'SMP is busy, try again in a moment.' };
+  if (isBusy()) return { success: false, error: 'SMP is busy, try again in a moment.' };
   const secret = { value, type: 'Selected text', chosen: true };
   const item = patternItem(secret, getEditorText(editor));
   if (item && getEditorText(editor).search(patternOf([item])) === -1) return { success: false, error: 'Select text within one paragraph.' };
-  const op = pendingSend = newOperation({ editor, fields: [editor], ttl: settings?.ttl });
+  const op = pendingSend = newOperation({ editor, fields: [editor], ttl: settings?.ttl, working: true });
+  showButtonProgress(); // Send waits until the link is there
   try {
     await secureFindings(op, [secret]);
     if (op.shorter) showManualSendHint(editor, `Secured.${op.shorter}`);
@@ -1957,7 +1995,7 @@ async function encryptSelection() {
   } catch (err) {
     return { success: false, error: err.message };
   } finally {
-    if (op === pendingSend) pendingSend = null;
+    if (op === pendingSend) endOperation();
   }
 }
 
@@ -1972,7 +2010,7 @@ function showButtonProgress(button) {
 
   progressHost = document.createElement('div');
   progressHost.id = 'secnote-btn-progress-host';
-  document.documentElement.appendChild(progressHost);
+  uiParent(pendingSend.editor).appendChild(progressHost);
 
   const shadow = progressHost.attachShadow({ mode: 'open' });
   shadow.innerHTML = `
@@ -2001,13 +2039,9 @@ function showButtonProgress(button) {
     </div>`;
 
   const pill = shadow.querySelector('.pill');
-  const GAP = 8;
-  // Prefer above the button; fall back to below if near top of viewport
-  if (rect.top > 48) {
-    pill.style.top  = (rect.top - 36 - GAP) + 'px';
-  } else {
-    pill.style.top  = (rect.bottom + GAP) + 'px';
-  }
+  // Above the button, below it near the top of the viewport, and in sight also when the button is not.
+  const top = rect.top > 48 ? rect.top - 44 : rect.bottom + 8;
+  pill.style.top = `${Math.max(8, Math.min(top, window.innerHeight - 44))}px`;
   // Align left edge with button, clamp to viewport
   const left = Math.min(rect.left, window.innerWidth - 220);
   pill.style.left = Math.max(8, left) + 'px';
@@ -2018,13 +2052,14 @@ function hideButtonProgress() {
 }
 
 let manualSendHintHost = null;
+let manualSendHintTimer = 0;
 
 function showManualSendHint(editor, message = 'Secured. Press Enter or Send again.') {
   hideManualSendHint();
   const rect = editor?.getBoundingClientRect?.();
   manualSendHintHost = document.createElement('div');
   manualSendHintHost.id = 'secnote-manual-send-hint-host';
-  document.documentElement.appendChild(manualSendHintHost);
+  uiParent(editor).appendChild(manualSendHintHost);
 
   const shadow = manualSendHintHost.attachShadow({ mode: 'open' });
   shadow.innerHTML = `
@@ -2036,21 +2071,22 @@ function showManualSendHint(editor, message = 'Secured. Press Enter or Send agai
         border-radius: 10px; padding: 7px 11px;
         font: 550 12px/1.3 var(--font); color: var(--text);
         box-shadow: 0 6px 20px rgb(0 0 0 / .18);
-        pointer-events: none; white-space: nowrap;
+        pointer-events: none; width: max-content; max-width: calc(100vw - 16px);
       }
       .hint svg { width: 14px; height: 14px; color: var(--accent); flex: none; }
     </style>
     <div class="hint" role="status">${LOCK_SVG}${escHtml(message)}</div>`;
 
   const hint = shadow.querySelector('.hint');
-  const top = rect ? Math.max(8, rect.top - 38) : 12;
-  const left = rect ? Math.max(8, Math.min(rect.left, window.innerWidth - 260)) : 12;
+  const top = rect ? Math.max(8, Math.min(rect.top, window.innerHeight) - 38) : 12;
+  const left = rect ? Math.max(8, Math.min(rect.left, window.innerWidth - hint.offsetWidth - 8)) : 12;
   hint.style.top = `${top}px`;
   hint.style.left = `${left}px`;
-  setTimeout(hideManualSendHint, 4000);
+  manualSendHintTimer = setTimeout(hideManualSendHint, Math.max(4000, message.length * 60));
 }
 
 function hideManualSendHint() {
+  clearTimeout(manualSendHintTimer); // of an earlier hint, it would take the next one away
   if (manualSendHintHost) {
     manualSendHintHost.remove();
     manualSendHintHost = null;
@@ -2094,7 +2130,7 @@ function handleSendKeydown(e) {
   checkedSendEvents.add(e);
 
   if (replaying || !isSendKeyEvent(e)) return;
-  if (pendingSend) { hold(e); return; }
+  if (isBusy()) { hold(e); return; }
 
   const modified = e.ctrlKey || e.metaKey;
   const target = eventTarget(e);
@@ -2133,7 +2169,7 @@ document.addEventListener('keydown', handleSendKeydown, true);
 // interceptor.js held a send back because the editor was marked. What is in it is looked up here:
 // the event comes from the page's world.
 function handlePageGuardSend(e) {
-  if (pendingSend || !isActiveSite()) return;
+  if (isBusy() || !isActiveSite()) return;
   const editor = resolveEventEditor(e);
   if (!editor) return;
   updateDiscordEditorSensitivity(editor);
@@ -2142,6 +2178,8 @@ function handlePageGuardSend(e) {
     keyEvent: { ctrlKey: !!e.detail?.ctrlKey, metaKey: !!e.detail?.metaKey } });
   const findings = composerFindings(op);
   if (findings.length) holdSend(op, findings);
+  // The mark was of an older text (an app can change its field without an input event).
+  else showManualSendHint(editor, 'Not sent. Press Enter or Send again.');
 }
 
 document.addEventListener('secnote-guard-send-blocked', handlePageGuardSend, true);
@@ -2199,7 +2237,7 @@ for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click',
 window.addEventListener('submit', e => {
   // The app's own submit after our press on its button or Enter: the form may hold more than that.
   if (replaying && !replaying.kept) return;
-  if (pendingSend) { hold(e); return; }
+  if (isBusy()) { hold(e); return; }
   const form = e.target;
   if (!isActiveSite() || form?.tagName !== 'FORM') return;
 

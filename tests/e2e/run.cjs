@@ -843,6 +843,139 @@ e2e('Slack: with "Enter starts a new line", replacing without asking does not se
   });
 });
 
+// ── A press that is held must not look like nothing happened ────────────────────────────────
+const progressShown = page => page.evaluate(() => !!document.querySelector('#secnote-btn-progress-host')?.checkVisibility());
+
+e2e('Custom: the page closes its own window, and the dialog in it, while SMP asks: sending goes on', async () => {
+  await customPage('/window', `<dialog id="win"><textarea id="mail"></textarea><button aria-label="Send">Send</button></dialog>
+    <textarea id="chat"></textarea><button id="other">Other</button>
+    <script>win.showModal(); win.querySelector('button').onclick = () => post(mail.value); other.onclick = () => { window.__other = true; };
+      chat.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); post(chat.value); chat.value = ''; } };</script>`, async page => {
+    await typeInto(page, '#mail', LINES[1]);
+    const before = sent.length;
+    await page.click('dialog button');
+    await page.locator('#secureBtn').waitFor({ timeout: 5000 });
+    await page.evaluate(() => document.getElementById('win').close()); // as on the browser's Back button
+    await page.click('#other');
+    assert.equal(await page.evaluate(() => window.__other), true, 'a click on the page is held');
+    await typeInto(page, '#chat', LINES[1]);
+    await page.keyboard.press('Enter');
+    await page.locator('#secureBtn').waitFor({ timeout: 5000 });
+    await page.evaluate(() => document.getElementById('win').showModal()); // now the page's window is over the dialog
+    const { x, y } = await page.locator('dialog button').boundingBox();
+    await page.mouse.click(x + 5, y + 5); // the dialog comes to the front under the press
+    assert.match(assertNoRawSecrets('closed', await secureAndWait(page, before, 'chat.corp.test')), LINK_RE);
+  });
+});
+
+e2e('Custom: the note "Encrypting secrets" is in sight also when the Send button is not', async () => {
+  await withSettings({ autoReplace: true }, { autoReplace: false }, () => customPage('/long', `<div class="chat"><div id="msg" contenteditable="true"></div>
+      <div style="height:3000px"></div><button aria-label="Send">Send</button></div>
+    <script>document.querySelector('button').onclick = () => post(msg.innerText);</script>`, async page => {
+    await typeInto(page, '#msg', LINES[1]);
+    const before = sent.length;
+    await withServer({ delay: 700 }, async () => {
+      await page.keyboard.press('Control+Enter');
+      await page.waitForTimeout(300);
+      const pill = await page.locator('#secnote-btn-progress-host .pill').boundingBox();
+      assert.ok(pill.y >= 0 && pill.y + pill.height <= page.viewportSize().height, JSON.stringify(pill));
+      await waitForSent(before, 'chat.corp.test');
+    });
+  }));
+});
+
+e2e('Custom: a Send button that acts on the touch, before any click, is held too', async () => {
+  await customPage('/touch', `<div class="chat"><div id="msg" contenteditable="true"></div><button aria-label="Send">Send</button></div>
+    <script>document.querySelector('button').addEventListener('touchend', e => { e.preventDefault(); post(msg.innerText); });
+      document.querySelector('button').onclick = () => post(msg.innerText);</script>`, async page => {
+    await typeInto(page, '#msg', LINES[1]);
+    const before = sent.length;
+    const cdp = await context.newCDPSession(page);
+    const { x, y, width, height } = await page.locator('button').boundingBox();
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: x + width / 2, y: y + height / 2 }] });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    assert.match(assertNoRawSecrets('touch', await secureAndWait(page, before, 'chat.corp.test')), LINK_RE);
+  });
+});
+
+e2e('Custom: webmail compose: what SMP says is in the page\'s window, not behind it', async () => {
+  const svc = service('Custom: webmail compose');
+  await withSettings({ autoReplace: true }, { autoReplace: false }, async () => {
+    const { page } = await openService(svc);
+    const inWindow = id => page.evaluate(id => !!document.querySelector(id)?.closest('dialog'), id);
+    try {
+      await typeMessage(page, svc, [LINES[1]]);
+      await withServer({ delay: 700 }, async () => {
+        await triggerSend(page, svc);
+        await page.waitForTimeout(300);
+        assert.equal(await inWindow('#secnote-btn-progress-host'), true);
+        await page.locator(svc.editor).press('Control+End');
+        await page.keyboard.type(' and more', { delay: 0 });
+        await page.waitForFunction(() => document.querySelector('#secnote-manual-send-hint-host'), null, { timeout: 30000 });
+      });
+      assert.match(await hintText(page), /^Secured, not sent/);
+      assert.equal(await inWindow('#secnote-manual-send-hint-host'), true);
+    } finally {
+      await page.close();
+    }
+  });
+});
+
+e2e('Custom: composer inside a same-origin iframe: Escape closes the dialog, and a removed frame takes it along', async () => {
+  const svc = service('Custom: composer inside a same-origin iframe');
+  const { page } = await openService(svc);
+  try {
+    await typeMessage(page, svc, [LINES[1]]);
+    const before = sent.length;
+    await page.evaluate(() => { window.__keys = 0; for (const doc of [document, frames[0].document]) doc.addEventListener('keydown', e => { if (e.key === 'Escape') window.__keys++; }); });
+    await page.keyboard.press('Control+Enter');
+    await page.locator('#secureBtn').waitFor({ timeout: 5000 });
+    await page.keyboard.press('Escape');
+    assert.equal(await guardShadow(page), false, 'Escape in the frame did nothing');
+    assert.equal(await page.evaluate(() => window.__keys), 0, 'the page saw the key');
+    await page.keyboard.press('Control+Enter');
+    await page.locator('#secureBtn').waitFor({ timeout: 5000 });
+    await page.evaluate(() => document.getElementById('editorFrame').remove());
+    assert.equal(await guardShadow(page), false, 'a dialog without its script covers the page');
+    assert.equal(sentSince(before, 'mail.frame.test').length, 0);
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('Custom: a Send button that takes the user\'s own click only: the user is told to press it', async () => {
+  await customPage('/own', `<div class="chat"><div id="msg" contenteditable="true"></div><button aria-label="Send">Send</button></div>
+    <script>document.querySelector('button').onclick = e => { if (e.isTrusted) { post(msg.innerText); msg.textContent = ''; } };</script>`, async page => {
+    await typeInto(page, '#msg', LINES[1]);
+    const before = sent.length;
+    await page.click('button');
+    await page.locator('#secureBtn').click({ timeout: 5000 });
+    await page.waitForFunction(() => document.querySelector('#secnote-manual-send-hint-host'), null, { timeout: 20000 });
+    assert.match(await hintText(page), /^Secured\. If it was not sent, press Enter or Send again\./);
+    await page.click('button');
+    assert.match(assertNoRawSecrets('own click', await waitForSent(before, 'chat.corp.test', 5000)), LINK_RE);
+  });
+});
+
+e2e('Slack: a text the app changed by itself: the held Enter says so, and the next one sends', async () => {
+  const svc = service('Slack (');
+  const { page } = await openService(svc);
+  try {
+    await typeMessage(page, svc, [LINES[1]]);
+    const before = sent.length;
+    await page.evaluate(sel => { document.querySelector(sel).innerHTML = '<p>see you at 12</p>'; }, svc.editor); // no input event
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(300);
+    if (!sentSince(before, 'app.slack.com').length) {
+      assert.equal(await hintText(page), 'Not sent. Press Enter or Send again.');
+      await page.keyboard.press('Enter');
+    }
+    assert.match((await waitForSent(before, 'app.slack.com', 5000))[0]?.body ?? '', /see you at 12/);
+  } finally {
+    await page.close();
+  }
+});
+
 // Apps that cut a long text, or empty their field, once the replacement is in it.
 for (const [what, breaks] of [['cuts the text', el => { if (el.value.length > 60) el.value = el.value.slice(0, 60); }],
   ['empties itself a moment later', el => { if (el.value.includes('{SC:')) setTimeout(() => { el.value = ''; }, 30); }]]) {
@@ -1972,6 +2105,29 @@ e2e('encrypt selection: an editor that keeps its own text: protected however lat
     const before = sent.length;
     await triggerSend(page, svc);
     await assertChosenNote(svc.name, plainBody(await waitForSent(before, new URL(svc.url).host, 5000)));
+  } finally {
+    await page.close();
+  }
+});
+
+e2e('encrypt selection: while the link is made, a Send that has to wait shows why', async () => {
+  const svc = service('Custom: Mattermost');
+  const { page } = await openService(svc);
+  try {
+    await typeMessage(page, svc, [CHOSEN_LINE]);
+    await selectChosen(page);
+    const before = sent.length;
+    await withServer({ delay: 700 }, async () => {
+      const done = encryptFromMenu(page, svc.editor);
+      await page.waitForTimeout(300);
+      await page.locator(svc.editor).press('Control+Enter');
+      assert.equal(await progressShown(page), true);
+      assert.equal(sentSince(before, 'chat.corp.test').length, 0);
+      await done;
+    });
+    assert.equal(await progressShown(page), false);
+    await page.locator(svc.editor).press('Enter');
+    await assertChosenNote(svc.name, plainBody(await waitForSent(before, 'chat.corp.test', 5000)));
   } finally {
     await page.close();
   }
