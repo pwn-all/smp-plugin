@@ -26,14 +26,21 @@ function findSecrets(text, enabledPatterns, statSettings) {
 
   try {
     const found = [];
-    for (let from = 0; from < text.length; from += SCAN_CHARS - SCAN_OVERLAP) {
+    for (let from = 0; ;) {
       const part = text.slice(from, from + SCAN_CHARS);
-      const last = from + SCAN_CHARS >= text.length;
-      found.push(...globalThis.SecNoteSecretDetector.findSecrets(part, { maxInputChars: SCAN_CHARS, statisticalTier, enabledIds: enabled })
-        .filter(f => last || f.end < part.length));
-      if (last) break;
+      const inPart = globalThis.SecNoteSecretDetector.findSecrets(part, { maxInputChars: SCAN_CHARS, statisticalTier, enabledIds: enabled });
+      if (from + SCAN_CHARS >= text.length) return found.concat(inPart);
+      found.push(...inPart.filter(f => f.end < part.length));
+      // What the end of this part cuts off (a word, a key block without its last line) starts the
+      // next one, however long it is.
+      let word = part.length;
+      while (word && !/\s/.test(part[word - 1])) word--;
+      const key = part.lastIndexOf('-----BEGIN ');
+      const openKey = /^-----BEGIN [A-Z ]{0,20}PRIVATE KEY/.test(part.slice(key, key + 50)) && !part.includes('-----END ', key);
+      const step = Math.min(SCAN_CHARS - SCAN_OVERLAP, word, openKey ? key : word);
+      if (step === 0) throw new Error('longer than one part');
+      from += step;
     }
-    return found;
   } catch {
     // Not checked is not clean: the whole text is a finding, the send is held and the user decides.
     return [{ id: UNSCANNED, type: 'Text that could not be checked', value: text.trim() }];
@@ -657,7 +664,10 @@ function getEditorSecrets(editor) {
   const text = getEditorText(editor);
   if (!text || !text.trim()) return [];
   if (scans.get(editor)?.text !== text) {
-    scans.set(editor, { text, found: findSecrets(maskSecNoteFooter(text), settings?.enabledPatterns, settings) });
+    const own = maskSecNoteFooter(text);
+    // Nothing but placeholders and links: secured, also when the detector is what fails.
+    const secured = !/[^\s*]/.test(own.replace(/\{SC:\d{4}\}/g, ''));
+    scans.set(editor, { text, found: secured ? [] : findSecrets(own, settings?.enabledPatterns, settings) });
   }
   return scans.get(editor).found;
 }
@@ -1869,7 +1879,8 @@ function hideManualSendHint() {
 // Holds a send whose text has findings: asks, or replaces them at once when the user chose that.
 function holdSend(op, findings) {
   pendingSend = op;
-  if (settings?.autoReplace && op.byUser) {
+  // Text that could not be checked is for the user to look at.
+  if (settings?.autoReplace && op.byUser && !findings.some(f => f.id === UNSCANNED)) {
     showButtonProgress(op.button);
     op.ttl = settings.ttl;
     secureAndSend(op, findings);

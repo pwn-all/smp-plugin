@@ -33,6 +33,24 @@ test('stays quiet on ordinary messages: addresses, links, files, ids, numbers, p
   }
 });
 
+test('a message of any length: a key block or a token across two parts of the scan is found whole', () => {
+  const bridge = readFileSync(join(__dirname, '../source/bridge.js'), 'utf8');
+  const scan = vm.runInContext(`${bridge.slice(bridge.indexOf('const STAT_ENTROPY_MAP'), bridge.indexOf('function maskValue'))};
+    globalThis.SecNoteSecretDetector = D; findSecrets`, ctx);
+  const values = (text, ids) => [...new Set(scan(text, ids).map(f => f.value))];
+  const block = lines => `-----BEGIN PRIV\x41TE KEY-----\n${'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDXb7bTgk3fj2Lx\n'.repeat(lines)}-----END PRIV\x41TE KEY-----`;
+  const log = length => 'just a log line\n'.repeat(Math.ceil(length / 16)).slice(0, length);
+  for (const at of [0, 229_900, 249_990, 400_000]) {
+    const key = block(310); // longer than two parts overlap
+    assert.deepEqual(values(`${log(at)}\n${key}\n${log(60_000)}`, ['private_key']), [key], `at ${at}`);
+  }
+  const token = `eyJhbGciOiJIUzI1NiJ9.${'eyJzdWIiOiIx'.repeat(2500)}.abcdefghijklmnop`;
+  assert.deepEqual(values(`${log(225_000)} ${token} ${log(60_000)}`, ['jwt']), values(token, ['jwt']));
+  // Longer than one part: not checked, so the whole text is held.
+  assert.deepEqual([...scan(`${log(1000)}\n${block(5000)}`, ['private_key'])].map(f => f.id), ['unscanned']);
+  assert.deepEqual(values(log(600_000), null), []);
+});
+
 test('several secrets in one message are reported once each, in order', () => {
   const message = 'staging access for the release:\npassword: Kx9-mQ2vLp7zT\n' +
     'token gh\x70_R7tY2uIo9pAs4dFg6hJk8lZx3cVb5nMq1wEe\ndb postgres://app:S3cr3tPa55w0rd@db.internal:5432/app';
