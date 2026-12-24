@@ -64,6 +64,7 @@
       "js": ["interceptor.js"],
       "run_at": "document_start",
       "all_frames": true,
+      "match_about_blank": true,
       "world": "MAIN"
     },
     {
@@ -71,7 +72,8 @@
       "js": ["vendor/argon2.js", "pow.js", "dist/secretDetector.js", "bridge.js"],
       "css": ["content.css"],
       "run_at": "document_start",
-      "all_frames": true
+      "all_frames": true,
+      "match_about_blank": true
     }
   ],
   "action": {

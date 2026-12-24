@@ -1194,6 +1194,30 @@ e2e('Gmail compose: the address behind a link goes with its text', async () => {
   }
 });
 
+e2e('Outlook on the web: Ctrl+Enter in a body that is an empty frame of its own asks too', async () => {
+  const svc = service('Outlook on the web /owa/');
+  const { page } = await openService(svc);
+  try {
+    // An editor in an about:blank frame that acts on the shortcut itself.
+    await page.evaluate(() => {
+      const frame = document.createElement('iframe');
+      document.getElementById('composer').replaceWith(frame);
+      const { body } = frame.contentDocument;
+      body.contentEditable = 'true';
+      body.addEventListener('keydown', e => { if (e.key === 'Enter' && e.ctrlKey) fetch('/owa/service.svc', { method: 'POST', body: body.innerText }); });
+    });
+    await page.waitForTimeout(300);
+    await page.frameLocator('iframe').locator('body').click();
+    await page.keyboard.type(LINES[1], { delay: 0 });
+    const before = sent.length;
+    await page.keyboard.press('Control+Enter');
+    await page.locator('#secureBtn').waitFor({ timeout: 5000 });
+    assert.equal(sentSince(before, 'mail.contoso.com').length, 0);
+  } finally {
+    await page.close();
+  }
+});
+
 e2e('Gmail compose: Enter in the Subject only moves on', async () => {
   const svc = service('Gmail compose, Send');
   const { page } = await openService(svc);

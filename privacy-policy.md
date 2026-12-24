@@ -84,7 +84,7 @@ The extension communicates **only** with the SecNote server set in its settings 
 | `activeTab` | After such a click only: replace the selected text with a SecNote link, or start protecting the current tab without a reload, and show a short message in it |
 | `optional_host_permissions` (all https, localhost) | Allow the user to add custom messaging sites at runtime; asked for one site at a time. The SecNote server needs none |
 
-Built-in content scripts run only on the explicitly listed messaging platforms (Slack, Discord, Telegram Web, Teams, WhatsApp Web, Gmail, Google Chat, LinkedIn messaging, Proton Mail, Outlook Web App). Outlook Web App runs on each organisation's own address, so it is recognised by its path: the scripts run on every HTTPS address with `/owa/` at the start of its path or one level below.
+Built-in content scripts run only on the explicitly listed messaging platforms (Slack, Discord, Telegram Web, Teams, WhatsApp Web, Gmail, Google Chat, LinkedIn messaging, Proton Mail, Outlook Web App). Outlook Web App runs on each organisation's own address, so it is recognised by its path: the scripts run on every HTTPS address with `/owa/` anywhere in its path.
 
 ---
 
